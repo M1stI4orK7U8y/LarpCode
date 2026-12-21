@@ -26,6 +26,55 @@ test("discovers a registered service", async () => {
   expect(await Service.discover({ file: registration, version: "other" })).toBeUndefined()
 })
 
+test("discovers only a service matching the executable identity", async () => {
+  await using fixture = await serviceFixture()
+  fixture.spawn("graceful")
+  await fixture.waitForFile()
+
+  expect(
+    await Service.discover({
+      file: fixture.registration,
+      version: "test",
+      match: (info) => info.executable === process.execPath,
+    }),
+  ).toEqual(expect.objectContaining({ url: expect.stringMatching(/^http:\/\//) }))
+  expect(
+    await Service.discover({
+      file: fixture.registration,
+      version: "test",
+      match: (info) => info.executable === "/stale/opencode",
+    }),
+  ).toBeUndefined()
+})
+
+test("replaces a same-version service whose registration lacks the matching executable identity", async () => {
+  await using fixture = await serviceFixture()
+  const registration = fixture.registration
+  const stale = fixture.spawn("graceful")
+  await fixture.waitForFile()
+  const original = await Bun.file(registration).json()
+  await Bun.write(
+    registration,
+    JSON.stringify({ id: original.id, version: original.version, url: original.url, pid: original.pid, password: original.password }),
+  )
+  const starts: EnsureReason[] = []
+
+  const endpoint = await ensure({
+    file: registration,
+    version: "test",
+    match: (info) => info.executable === process.execPath,
+    command: fixture.command("delayed", "10"),
+    onStart: (reason) => starts.push(reason),
+  })
+  const replacement = await Bun.file(registration).json()
+  fixture.track(replacement.pid)
+
+  expect(await stale.exited).toBe(stoppedExitCode)
+  expect(replacement.pid).not.toBe(original.pid)
+  expect(endpoint.url).toBe(replacement.url)
+  expect(starts).toEqual(["version-mismatch"])
+})
+
 test("discovers a service registered under another channel name", async () => {
   await using fixture = await serviceFixture()
   fixture.spawn("graceful")

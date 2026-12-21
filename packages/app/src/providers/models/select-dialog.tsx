@@ -60,6 +60,7 @@ import { SettingsList } from "@/settings/list"
 import {
   CONSOLE_GROUP_KEY,
   consoleModelGroup,
+  LarpcodeDisclosure,
   ProviderModelIcon,
   ProviderModelSections,
 } from "@/providers/models/provider-group"
@@ -83,6 +84,9 @@ const favoriteKeybind = parseKeybind("mod+f")
 const modelKey = (model: ModelItem) => `${model.provider.id}:${model.id}`
 
 const sortModelGroups = (a: { category: string; items: ModelItem[] }, b: { category: string; items: ModelItem[] }) => {
+  if (a.category === "larpcode" && b.category !== "larpcode") return -1
+
+  if (b.category === "larpcode" && a.category !== "larpcode") return 1
   const aIndex = popularProviders.indexOf(a.category)
   const bIndex = popularProviders.indexOf(b.category)
   const aPopular = aIndex >= 0
@@ -211,6 +215,11 @@ const ModelList: Component<{
                   >
                     <span class="min-w-0 truncate">{item.name}</span>
                   </Tooltip>
+                  <Show when={item.provider.id === "larpcode"}>
+                    <span class="min-w-0 shrink-[999] truncate text-v2-text-text-faint">
+                      {language.t("dialog.provider.larpcode.sublabel")}
+                    </span>
+                  </Show>
                   <Show when={isFreeModel(item)}>
                     <Badge class="shrink-0">{language.t("model.tag.free")}</Badge>
                   </Show>
@@ -953,6 +962,11 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
           <span class="min-w-0 truncate">
             <SearchHighlight text={item().name} />
           </span>
+          <Show when={item().provider.id === "larpcode"}>
+            <span class="min-w-0 shrink-[999] truncate text-v2-text-text-faint">
+              {language.t("dialog.provider.larpcode.sublabel")}
+            </span>
+          </Show>
           {/* Favorites and Recent mix providers, so their rows name one, with its workspace when its header has one. */}
           <Show when={row.model.group.title}>
             <span class="min-w-0 shrink-[999] truncate text-v2-text-text-faint">{labels.name(item().provider)}</span>
@@ -1038,6 +1052,10 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
             header={(row) => (
               <span data-slot="model-dialog-header-label" class="flex min-w-0 items-center gap-1.5">
                 <span class="min-w-0 truncate">{row.group.title ?? labels.name(row.item.provider)}</span>
+                <Show when={!row.group.title && row.group.category === "larpcode"}>
+                  <Badge class="shrink-0">{language.t("dialog.provider.larpcode.badge")}</Badge>
+                  <LarpcodeDisclosure class="hidden min-w-0 items-center gap-1 truncate text-12-regular text-v2-text-text-muted sm:flex" />
+                </Show>
                 <Show when={!row.group.title && labels.workspace(row.item.provider)}>
                   {(workspace) => <Badge class="shrink-0">{workspace()}</Badge>}
                 </Show>

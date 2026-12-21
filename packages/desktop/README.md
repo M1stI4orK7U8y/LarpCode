@@ -19,13 +19,31 @@ the unpacked app on Windows, and AppImage/deb/rpm on Linux. The release workflow
 bun run build && bun run pack
 ```
 
+Desktop packaging bundles the pinned egress helpers (`wireproxy`, `wgcf`, `tor`)
+from `installer/deps` when present. Stage them for the target first with
+`bun run script/fetch-installer-deps.ts --target=<target>` (Windows x64 also
+bundles curl-impersonate). `afterPack` verifies the staged files against the
+shared runtime manifest, marks Linux/macOS binaries executable, and macOS
+signing/notarization (enabled by the `APPLE_ID`/`APPLE_API_KEY` environment
+variables) includes the bundled binaries. Without a staged bundle, runtime
+auto-install downloads and verifies the pinned helpers into user data; Windows
+arm64 relies on this because wireproxy has no Windows arm64 release.
+
 Both read the same environment as every other release package:
 
-| Variable           | Meaning                                                                                                         |
-| ------------------ | --------------------------------------------------------------------------------------------------------------- |
-| `OPENCODE_CHANNEL` | `dev` (default), `beta`, or `latest`/`prod`. Picks the app identity, icons and bundled CLI.                     |
-| `OPENCODE_VERSION` | Version stamped into the app and its packages.                                                                  |
-| `OPENCODE_TARGET`  | `darwin-arm64`, `darwin-x64`, `windows-arm64`, `windows-x64`, `linux-x64`, `linux-arm64`. Defaults to the host. |
+| Variable           | Meaning                                                                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `OPENCODE_CHANNEL` | `local` (default for `bun dev`), `dev`, `beta`, or `latest`/`prod`. Picks the app identity, icons and bundled CLI.                         |
+| `OPENCODE_VERSION` | Concrete display version stamped into the app and its packages. Defaults to the repo-root `VERSION`; `0.0.0-*` values are build metadata only. |
+| `OPENCODE_TARGET`  | `darwin-arm64`, `darwin-x64`, `windows-arm64`, `windows-x64`, `linux-x64`, `linux-arm64`. Defaults to the host.                            |
+
+The display version comes from the repo-root `VERSION` file (currently
+`1.1.0`). A concrete non-preview `OPENCODE_VERSION` wins for release builds;
+preview `0.0.0-*` values are never shown in the app. `bun run build`, `bun run
+pack`, and direct `electron-builder` invocations all stamp this version into
+the packaged app so `app.getVersion()` and the About view match `VERSION`.
+Internal workspace `package.json` versions are not display versions and should
+not be bumped for a release.
 
 The CLI is placed outside `app.asar` in the application's resources directory, and packaging fails if it is missing.
 `bun run build` uses `packages/cli/dist` when that holds the target's CLI. Otherwise `dev` (and `local`, unset or unrecognized)
@@ -33,6 +51,42 @@ downloads the published dev CLI, `beta` downloads the beta CLI, and `prod`/`late
 
 `bun dev` is separate from packaging: it uses local renderer/server mode, the dev app identity, and the CLI source by
 default. `bun dev --download-server <version>` instead downloads that CLI version for local development.
+
+## Networking
+
+LarpCode routes its own traffic through app-scoped tunnels selected in
+**Settings → Network** (Direct, WARP, or Tor). The server sidecar owns the
+single `wireproxy`/`tor` tunnel; the desktop main process never starts one. For
+WARP, main polls the sidecar's public egress state, reads the authenticated
+loopback proxy descriptor only while WARP is ready, and applies the Electron
+session proxy (`session.defaultSession.setProxy`) with loopback bypass and
+proxy credentials answered through `app`'s `login` event. When WARP is not
+ready or the sidecar is unavailable, the session points at a local reject
+listener (fail closed) instead of falling back to a direct connection. On
+stop, mode switch, or quit, main restores the session proxy it captured at
+startup. The updater and renderer use `session.defaultSession.fetch`, so they
+follow the session proxy too. Tor is enforced by the sidecar router for
+`opencode.ai` requests only; other apps and shell commands are unaffected.
+LarpCode does not set `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` for child
+processes; Direct uses the normal connection. When the sidecar reports that
+WARP or Tor cannot start because `wireproxy`, `wgcf`, or Tor is missing, the
+desktop shows a native notification with the fix (`Settings → Network` setup or
+`larpcode egress setup`, or switch to Direct); the notice is deduplicated per
+failure until the tunnel recovers. The server runs the 15-second tunnel
+watchdog, readiness checklist, route preview/probe, rotation history, and
+per-request log; see [`docs/network.md`](../../docs/network.md) for routing
+rules, readiness proofs, state directories, dependency auto-install, backup,
+and CLI commands.
+
+## Auto JB and backups
+
+The sidecar forces an Auto JB catalog refresh on every server start and
+revalidates stale copies in the background. The renderer's **Settings → General
+→ Auto JB** section edits the catalog URL/TTL, shows remote/local counts and
+cached copy status, triggers **Refresh now**, and lists local drop-in errors
+from `<data>/auto-jb/local/`. **Settings → Backup** exports/restores encrypted
+`.lcbak` files (settings, Auto JB sets, local drop-ins; no tunnel credentials or
+egress history) through the sidecar's `/_larpcode/backup` routes.
 
 ## Beta channel
 
@@ -58,7 +112,7 @@ and `SENTRY_*` environment removed), so it never touches the developer's app, pr
 ```bash
 # A returning user's launches of two packaged builds (pack each with OPENCODE_CHANNEL=beta or prod), or two installed
 # channels.
-strobe bench perf/startup.bench.ts --target desktop --base exe:<old>/OpenCode.exe --head exe:<new>/OpenCode.exe
+strobe bench perf/startup.bench.ts --target desktop --base exe:<old>/LarpCode.exe --head exe:<new>/LarpCode.exe
 strobe bench perf/startup.bench.ts --target desktop --base app:opencode --head app:opencode-beta
 
 # The first launch after an install.
@@ -82,5 +136,5 @@ them; `first launch` starts each launch without them. `--why always` adds a prof
 launch per build: the main process and the renderer, both from their first statement.
 
 A packaged beta or prod build registers itself as the `opencode://` handler when it starts, even from the bench; the
-installed app takes the registration back on its next launch. Those channels run with `HTTPS_PROXY` pointed at a
-closed port (`--offline` forces it for dev) so the updater's first check fails fast instead of reaching GitHub.
+installed app takes the registration back on its next launch. Update checks use the app session
+(`session.defaultSession.fetch`) and therefore follow the desktop's egress proxy lifecycle.

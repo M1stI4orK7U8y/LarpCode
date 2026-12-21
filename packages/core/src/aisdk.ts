@@ -43,7 +43,21 @@ import type { ID, RuntimeInfo } from "./model.js"
 import { Provider } from "./provider.js"
 import { State } from "./state.js"
 import { stringify } from "./tool/runtime.js"
-import { torFetch } from "./larpcode-socks-dispatcher.js"
+import { markEgressRequest, diag, getEgressSnapshot, type RouteReason } from "@opencode/util/larpcode-egress-state"
+import { noteIpUsage } from "@opencode/util/larpcode-egress-history"
+import { tlsFallbackFetch } from "@opencode/util/larpcode-tls-fallback"
+import {
+  assertCustomFetchUsable,
+  routeCertifiedFetch,
+  routeFetch,
+  type DecidedRoute,
+  type RouteInfo,
+  type RouteTransport,
+} from "@opencode/util/larpcode-egress-router"
+import { recordHttp413 } from "./http413-diagnostics.js"
+import { recordHttp429 } from "./http429-diagnostics.js"
+import { waitEgressReady } from "./larpcode-egress-service.js"
+import { coreOnly, forgetTrim, knownTrim, learnTrim } from "./larpcode-tool-trim.js"
 
 type SDK = any
 type UserContent = Extract<LanguageModelV3Message, { role: "user" }>["content"]
@@ -137,7 +151,10 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
   const customFetch = settings.fetch
   const timeouts = Provider.timeouts(settings)
   const tls = Provider.tls(settings)
+  const outboundFetch = withTlsFallback(outbound)
+  const customBase = isFetch(customFetch) ? withTlsFallback(customFetch as Fetch) : undefined
   options.fetch = async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const startedAt = Date.now()
     const opts = { ...(init ?? {}) }
     // A plain AbortSignal.timeout would keep running into the body stream, so the header limit uses
     // a timer that is cleared once headers arrive. The whole-request limit is meant to span the body.
@@ -168,17 +185,90 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
     if (tls && https && !certified) throw new Error("Client certificates aren't supported on this runtime")
     // A followed redirect keeps the TLS options, so it would present the client certificate to another host.
     if (certified) Object.assign(opts, certified.init, { redirect: "error" })
+    let routed: { decision: DecidedRoute; transport: RouteTransport } | undefined
+    const markRoute = (decision: DecidedRoute, info?: RouteInfo) => {
+      routed = { decision, transport: info?.transport ?? "unknown" }
+    }
     const send: Fetch = certified
-      ? certified.fetch
+      ? (url, init) =>
+          routeCertifiedFetch(
+            { fetch: certified.fetch as unknown as typeof fetch },
+            url,
+            init as RequestInit,
+            undefined,
+            { onRoute: markRoute },
+          ) as Promise<Response>
       : isFetch(customFetch)
-        ? customFetch
-        : (url, init) => torOutbound(url, init, outbound)
+        ? (url, init) => {
+            assertCustomFetchUsable(customFetch)
+            return routeFetch(url, init as RequestInit, {
+              baseFetch: (customBase ?? (customFetch as unknown as typeof fetch)) as unknown as typeof fetch,
+              baseTransport: "custom",
+              directBase: false,
+              allowImpersonate: false,
+              onRoute: markRoute,
+            }) as Promise<Response>
+          }
+        : (url, init) =>
+            routeFetch(url, init as RequestInit, {
+              baseFetch: outboundFetch as unknown as typeof fetch,
+              baseTransport: "native",
+              onRoute: markRoute,
+            }) as Promise<Response>
+    const sendWithTrim = withToolTrim(send, String(model.providerID))
     const middleware = httpMiddleware.getStore()
-    const res = await (
+    if (isFetch(customFetch)) assertCustomFetchUsable(customFetch)
+    // Startup/readiness gate: while WARP/Tor is selected, a request waits for a
+    // proven tunnel or fails closed with an actionable error. Direct passes through.
+    await waitEgressReady()
+    const response = await (
       middleware
-        ? throughMiddleware(middleware, send, input, { ...opts, timeout: false })
-        : send(input, { ...opts, timeout: false })
+        ? throughMiddleware(middleware, sendWithTrim, input, { ...opts, timeout: false })
+        : sendWithTrim(input, { ...opts, timeout: false })
     ).finally(() => clearTimeout(headerTimer))
+    const route = routed
+    if (route && route.decision.route !== "direct") {
+      const snapshot = getEgressSnapshot()
+      markEgressRequest(route.decision.route, route.decision.host, route.decision.reason as RouteReason, {
+        status: response.status,
+        durationMs: Date.now() - startedAt,
+        providerID: String(model.providerID),
+        modelID: String(model.modelID ?? model.id),
+      })
+      if (snapshot.mode === route.decision.route && snapshot.exitIp) {
+        try {
+          noteIpUsage(snapshot.exitIp)
+        } catch {
+          /* usage persistence is best effort */
+        }
+      }
+    }
+    if (response.status === 413 || response.status === 429) {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+      let body: string | undefined
+      try {
+        body = await response.clone().text()
+      } catch {
+        body = undefined
+      }
+      if (response.status === 413) {
+        recordHttp413({
+          url,
+          headers: response.headers,
+          body: body === undefined ? undefined : body.slice(0, 65_536),
+          model: `${model.providerID}/${model.modelID ?? model.id}`,
+        })
+      } else {
+        recordHttp429({
+          url,
+          headers: response.headers,
+          body: body === undefined ? undefined : body.slice(0, 65_536),
+          model: `${model.providerID}/${model.modelID ?? model.id}`,
+          transport: route?.transport ?? "unknown",
+        })
+      }
+    }
+    const res = response
     if (timeouts.chunkTimeout === false) return res
     return wrapSSE(res, timeouts.chunkTimeout, chunks)
   }
@@ -190,34 +280,101 @@ type Fetch = (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) =>
 
 const isFetch = (value: unknown): value is Fetch => typeof value === "function"
 
-// LarpCode sends opencode.ai traffic through the bundled Tor dispatcher, so a rotated exit applies
-// to the Console calls the provider makes on the user's behalf. Everything else keeps the provider's
-// own fetch or the runtime's outbound client. Set LARPCODE_DIAG=1 to log the routing decision.
-function torOutbound(input: Parameters<typeof fetch>[0], init: BunFetchRequestInit | undefined, outbound: Fetch) {
-  try {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
-    const host = new URL(url).hostname.toLowerCase()
-    if (host === "opencode.ai" || host.endsWith(".opencode.ai")) {
-      diag(`[aisdk-send] tor ${url.slice(0, 120)}`)
-      return torFetch(input, init as RequestInit)
-    }
-  } catch (error) {
-    diag(`[aisdk-send] ${(error as Error).message}`)
-  }
-  return outbound(input, init)
+// Per-origin TLS fallback state must survive across requests, so wrap each
+// underlying fetch once.
+const tlsFallbacks = new WeakMap<object, Fetch>()
+
+function withTlsFallback(fetchImpl: Fetch): Fetch {
+  if (typeof Bun === "undefined") return fetchImpl
+  const key = fetchImpl as unknown as object
+  const existing = tlsFallbacks.get(key)
+  if (existing) return existing
+  const wrapped = tlsFallbackFetch({
+    fetch: fetchImpl as unknown as (input: Request | string | URL, init?: RequestInit) => Promise<Response>,
+    onFallback: (origin) => diag(`[tls] classical fallback origin=${origin}`),
+  }) as unknown as Fetch
+  tlsFallbacks.set(key, wrapped)
+  return wrapped
 }
 
-function diag(line: string) {
-  if (process.env.LARPCODE_DIAG !== "1") return
+const TRIM_REFUSAL_BODY =
+  /FreeUsageLimit|BudgetLimit|GoUsageLimit|usage limit|limit reached|too many tools|invalid tools?|tool list|rate.?limit|quota/i
+
+function trimCandidate(status: number): boolean {
+  return status === 429 || status === 403 || status === 400 || status === 422
+}
+
+function trimRefusal(status: number, body: string): boolean {
+  if (status === 429 || status === 403) return TRIM_REFUSAL_BODY.test(body)
+  if (status === 400 || status === 422) return /tool/i.test(body) && TRIM_REFUSAL_BODY.test(body)
+  return false
+}
+
+function requestBodyText(body: unknown): string | undefined {
+  if (typeof body === "string") return body
+  if (body instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(body))
+  if (ArrayBuffer.isView(body)) {
+    return new TextDecoder().decode(new Uint8Array(body.buffer, body.byteOffset, body.byteLength))
+  }
+  return undefined
+}
+
+function withRequestBody(init: BunFetchRequestInit | undefined, body: string): BunFetchRequestInit {
+  const next: BunFetchRequestInit = { ...(init ?? {}), body }
+  if (init?.headers !== undefined) {
+    const headers = new Headers(init.headers as RequestInit["headers"])
+    headers.delete("content-length")
+    next.headers = headers
+  }
+  return next
+}
+
+async function cloneText(response: Response): Promise<string> {
   try {
-    const os = require("node:os")
-    const path = require("node:path")
-    const fs = require("node:fs")
-    const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
-    const file = path.join(data, "opencode", "log", "larpcode-diag.log")
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.appendFileSync(file, `${new Date().toISOString()} ${line}\n`)
-  } catch {}
+    return (await response.clone().text()).slice(0, 16_384)
+  } catch {
+    return ""
+  }
+}
+
+// OpenCode Free sometimes refuses a request only because of the tool list.
+// Retry once with the core coding tools, remember the trimmed list, and forget
+// it if the trimmed request is refused too.
+function withToolTrim(send: Fetch, providerID: string): Fetch {
+  if (providerID !== "opencode") return send
+  return async (input, init) => {
+    const raw = requestBodyText(init?.body)
+    if (raw === undefined) return send(input, init)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw) as unknown
+    } catch {
+      return send(input, init)
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return send(input, init)
+    const tools = (parsed as { tools?: unknown }).tools
+    if (!Array.isArray(tools) || tools.length === 0) return send(input, init)
+    const original = parsed
+    let trimmed = knownTrim(providerID, original) ? coreOnly(original) : undefined
+    let response = await send(input, trimmed ? withRequestBody(init, JSON.stringify(trimmed.chat)) : init)
+    if (!trimmed && trimCandidate(response.status)) {
+      const text = await cloneText(response)
+      if (trimRefusal(response.status, text)) {
+        const next = coreOnly(original)
+        if (next) {
+          await response.body?.cancel().catch(() => undefined)
+          learnTrim(providerID, original)
+          trimmed = next
+          response = await send(input, withRequestBody(init, JSON.stringify(next.chat)))
+        }
+      }
+    }
+    if (trimmed && trimCandidate(response.status)) {
+      const text = await cloneText(response)
+      if (trimRefusal(response.status, text)) forgetTrim(providerID, original)
+    }
+    return response
+  }
 }
 
 // HTTP hook middleware is scoped to one model request, but the SDK's fetch is baked into the

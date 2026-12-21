@@ -44,6 +44,15 @@ if (process.env.OPENCODE_SSH_ASKPASS_PORT) {
   process.exit(await Effect.runPromise(askpass.pipe(Effect.provide(NodeServices.layer))))
 }
 
+// Hidden parent-watchdog mode for the server-owned WARP/Tor child. It must run
+// before the plugin runtime and command layer: it only spawns the real child,
+// writes the pid record, and exits when the server parent disappears.
+if (process.argv.some((arg) => arg.startsWith("--egress-supervisor="))) {
+  const { runSupervisor, supervisorSpecFromArgv } = await import("@opencode/util/larpcode-egress-supervisor")
+  const spec = supervisorSpecFromArgv(process.argv)
+  process.exit(spec ? await runSupervisor(spec) : 1)
+}
+
 let terminated = false
 
 const Handlers = Runtime.handlers(Commands, {
@@ -83,8 +92,20 @@ const Handlers = Runtime.handlers(Commands, {
   stats: () => import("./commands/handlers/stats"),
   usage: () => import("./commands/handlers/usage"),
   reset: () => import("./commands/handlers/reset"),
+  backup: {
+    export: () => import("./commands/handlers/backup/export"),
+    restore: () => import("./commands/handlers/backup/restore"),
+  },
   settings: () => import("./commands/handlers/settings"),
   doctor: () => import("./commands/handlers/doctor"),
+  egress: {
+    status: () => import("./commands/handlers/egress/status"),
+    mode: () => import("./commands/handlers/egress/mode"),
+    setup: () => import("./commands/handlers/egress/setup"),
+    test: () => import("./commands/handlers/egress/test"),
+    rotate: () => import("./commands/handlers/egress/rotate"),
+    stop: () => import("./commands/handlers/egress/stop"),
+  },
   mini: () => import("./commands/handlers/mini"),
   run: () => import("./commands/handlers/run"),
   pair: () => import("./commands/handlers/pair"),

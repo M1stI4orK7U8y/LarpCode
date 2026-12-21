@@ -151,3 +151,7 @@ export function LocalProvider(props: ParentProps) {
 export function useLocal() {
   return useContext(LocalContext) ?? makeDefaultLocal()
 }
+
+export function tryUseLocal() {
+  return useContext(LocalContext)
+}

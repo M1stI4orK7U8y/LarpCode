@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import { keptStages, serviceVersion, shouldRetryEnsure } from "./cli-version"
+import {
+  binaryIdentity,
+  keptStages,
+  sameExecutable,
+  serviceVersion,
+  shouldRetryEnsure,
+  stagedBinaryName,
+} from "./cli-version"
 
 describe("cli-version", () => {
   test.each([
@@ -26,8 +33,27 @@ describe("cli-version", () => {
       message: "Background service uses an incompatible health protocol. Update this client or explicitly restart the service.",
       expected: false,
     },
-    { version: "2.0.32", message: "Background service failed to start", expected: false },
+    { version: "2.0.32", message: "Background service failed to start", expected: true },
   ])("shouldRetryEnsure($version, $message) -> $expected", (input) => {
     expect(shouldRetryEnsure(input.version, input.message)).toBe(input.expected)
+  })
+
+  test("a rebuilt executable gets a different staged name", () => {
+    const first = binaryIdentity({ size: 1024, mtimeMs: 1_700_000_000_000 })
+    const rebuilt = binaryIdentity({ size: 1024, mtimeMs: 1_700_000_000_500 })
+
+    expect(rebuilt).not.toBe(first)
+    expect(binaryIdentity({ size: 1024, mtimeMs: 1_700_000_000_000.9 })).toBe(first)
+    expect(stagedBinaryName(first, "win32")).toBe(`opencode-cli-${first}.exe`)
+    expect(stagedBinaryName(first, "linux")).toBe(`opencode-cli-${first}`)
+  })
+
+  test.each([
+    { left: "C:/cli/opencode-cli.exe", right: "c:/CLI/opencode-cli.exe", platform: "win32" as const, expected: true },
+    { left: "/cli/opencode-cli", right: "/cli/OPENCODE-CLI", platform: "linux" as const, expected: false },
+    { left: undefined, right: "/cli/opencode-cli", platform: "linux" as const, expected: false },
+    { left: "/cli/opencode-cli", right: undefined, platform: "linux" as const, expected: false },
+  ])("sameExecutable($left, $right, $platform) -> $expected", (input) => {
+    expect(sameExecutable(input.left, input.right, input.platform)).toBe(input.expected)
   })
 })

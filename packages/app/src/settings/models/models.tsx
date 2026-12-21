@@ -67,6 +67,9 @@ export const SettingsModels: Component<{
     sortBy: (a, b) => a.name.localeCompare(b.name),
     groupBy: (x) => x.provider.id,
     sortGroupsBy: (a, b) => {
+      if (a.category === "larpcode" && b.category !== "larpcode") return -1
+
+      if (b.category === "larpcode" && a.category !== "larpcode") return 1
       const aIndex = popularProviders.indexOf(a.category)
       const bIndex = popularProviders.indexOf(b.category)
       const aPopular = aIndex >= 0

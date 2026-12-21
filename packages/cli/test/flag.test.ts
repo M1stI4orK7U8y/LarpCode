@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { NodeServices } from "@effect/platform-node"
-import { Effect, Exit, Option } from "effect"
+import { Console, Effect, Exit, Option } from "effect"
 import { Argument, CliOutput, Command, Flag } from "effect/cli"
 import { CliFlag } from "../src/framework/flag"
 
@@ -86,4 +86,21 @@ test("renders the value as optional in help", async () => {
     ),
   )
   expect(pages.join("\n")).toMatch(/--worktree, -w \[=name\]\s+Start in a new git worktree/)
+})
+
+test("--version prints the display version", async () => {
+  const output: string[] = []
+  const capture = Object.assign(Object.create(console), {
+    log: (message: unknown) => void output.push(String(message)),
+    error: () => {},
+  })
+  const command = Command.make("larpcode").pipe(Command.withHandler(() => Effect.void))
+  await Effect.runPromise(
+    Command.runWith(command, { version: "1.0.2" })(["--version"]).pipe(
+      Effect.provide(CliOutput.layer(CliOutput.defaultFormatter({ colors: false }))),
+      Effect.provideService(Console.Console, capture),
+      Effect.provide(NodeServices.layer),
+    ),
+  )
+  expect(output).toEqual(["larpcode v1.0.2"])
 })

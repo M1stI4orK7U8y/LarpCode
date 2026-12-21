@@ -1,15 +1,39 @@
-import { existsSync, statSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
+import {
+  dependencyEnv,
+  IMPERSONATE_VERSION,
+  resolveAsset,
+  TOR_VERSION,
+  WGCF_VERSION,
+  WIREPROXY_VERSION,
+  type EgressDependencyID,
+} from "./larpcode-egress-manifest.js"
+import { installedAsset } from "./larpcode-deps-install.js"
+import { larpcodeDataDir } from "./larpcode-egress-state.js"
 
-// Shared optional-dependency probes. The CLI doctor, the server-side LarpCode
-// settings endpoint, and the TUI warning surface all read this so the wording
-// and detection strategy stay identical.
+// Shared dependency probes. The CLI doctor, the server-side LarpCode
+// settings/egress endpoints, and the TUI settings dialog all read this so
+// detection order and wording stay identical:
+// env override -> bundled -> managed user data -> PATH.
 
-export type DependencyID = "warp" | "tor" | "impersonate"
+export type DependencyID = EgressDependencyID
+
+export type DependencySource = "env" | "bundled" | "managed" | "path"
+
+export type DependencyResolution =
+  | { readonly path: string; readonly source: DependencySource }
+  | {
+      readonly path?: undefined
+      readonly source?: undefined
+      readonly reason: "missing" | "disabled" | "invalid-env"
+      readonly envValue?: string
+    }
 
 export type Dependency = {
   id: DependencyID
   name: string
+  version?: string
   installed: boolean
   path?: string
   detail: string
@@ -27,44 +51,100 @@ export type Report = {
   missing: number
 }
 
-const WARP_CANDIDATES = [
-  "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe",
-  "C:\\Program Files (x86)\\Cloudflare\\Cloudflare WARP\\warp-cli.exe",
-]
+function binaryNames(id: DependencyID): string[] {
+  if (id === "wireproxy") return process.platform === "win32" ? ["wireproxy.exe"] : ["wireproxy"]
+  if (id === "wgcf") return process.platform === "win32" ? ["wgcf.exe"] : ["wgcf"]
+  if (id === "tor") return process.platform === "win32" ? ["tor.exe"] : ["tor"]
+  return process.platform === "win32" ? ["curl-impersonate.exe"] : ["curl-impersonate"]
+}
 
-export function findWarp(): string | undefined {
-  for (const candidate of WARP_CANDIDATES) if (existsSync(candidate)) return candidate
-  return findOnPath(["warp-cli", "warp-cli.exe"])
+function impersonateDisabled(value: string): boolean {
+  return value === "" || value === "0" || value.toLowerCase() === "none"
+}
+
+function bundledFolders(id: DependencyID): string[] {
+  if (id === "wireproxy") return ["warp", "wireproxy"]
+  if (id === "wgcf") return ["warp", "wgcf"]
+  if (id === "tor") return ["tor"]
+  return ["impersonate"]
+}
+
+function findBundledFor(id: DependencyID): string | undefined {
+  for (const folder of bundledFolders(id)) {
+    for (const name of binaryNames(id)) {
+      const found = findBundled("deps", folder, name)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
+function findManagedFor(id: DependencyID): string | undefined {
+  const asset = resolveAsset(id)
+  if (!asset) return undefined
+  return installedAsset(id, asset, larpcodeDataDir())
+}
+
+function findPathFor(id: DependencyID): string | undefined {
+  return findOnPath(binaryNames(id))
+}
+
+export function resolveDependency(id: DependencyID): DependencyResolution {
+  const envName = dependencyEnv[id]
+  const override = process.env[envName]
+  if (override !== undefined) {
+    if (id === "impersonate" && impersonateDisabled(override)) {
+      return { reason: "disabled", envValue: override }
+    }
+    // An explicit non-empty override either points at a real file or fails
+    // closed; never silently fall through to another binary.
+    if (override !== "") {
+      if (isFile(override)) return { path: override, source: "env" }
+      return { reason: "invalid-env", envValue: override }
+    }
+  }
+  const bundled = findBundledFor(id)
+  if (bundled) return { path: bundled, source: "bundled" }
+  const managed = findManagedFor(id)
+  if (managed) return { path: managed, source: "managed" }
+  const onPath = findPathFor(id)
+  if (onPath) return { path: onPath, source: "path" }
+  return { reason: "missing" }
+}
+
+export function findWireproxy(): string | undefined {
+  return resolveDependency("wireproxy").path
+}
+
+export function findWgcf(): string | undefined {
+  return resolveDependency("wgcf").path
 }
 
 export function findTor(): string | undefined {
-  const binary = process.platform === "win32" ? "tor.exe" : "tor"
-  const override = process.env.LARPCODE_TOR_BIN
-  if (override && existsSync(override)) return override
-  const bundled = findBundled("deps", "tor", binary)
-  if (bundled) return bundled
-  // Linux installs (for example the Arch `tor` package) provide tor on PATH
-  // instead of bundling it next to the executable.
-  return findOnPath([binary])
+  return resolveDependency("tor").path
 }
 
 export function findImpersonate(): string | undefined {
-  const binary = process.platform === "win32" ? "curl-impersonate.exe" : "curl-impersonate"
-  const override = process.env.LARPCODE_CURL_IMPERSONATE
-  if (override && override !== "0" && override.toLowerCase() !== "none" && existsSync(override)) return override
-  const bundled = findBundled("deps", "impersonate", binary)
-  if (bundled) return bundled
-  return findOnPath([binary])
+  return resolveDependency("impersonate").path
 }
 
 export function findBundled(...parts: string[]): string | undefined {
+  const roots: string[] = []
   let directory = path.dirname(process.execPath)
   for (let index = 0; index < 6; index++) {
-    const candidate = path.join(directory, ...parts)
-    if (existsSync(candidate)) return candidate
+    roots.push(directory)
     const parent = path.dirname(directory)
     if (parent === directory) break
     directory = parent
+  }
+  // electron-builder packs extraResources under the app's resources dir
+  // (process.resourcesPath); the Windows installer places deps next to the
+  // executable, which the ancestor walk above already covers.
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath
+  if (typeof resourcesPath === "string" && resourcesPath) roots.push(resourcesPath)
+  for (const root of roots) {
+    const candidate = path.join(root, ...parts)
+    if (existsSync(candidate)) return candidate
   }
   return undefined
 }
@@ -109,50 +189,101 @@ export function redactProxy(value: string): string {
   }
 }
 
+function managedMarkerVersion(id: EgressDependencyID, binary: string): string | undefined {
+  try {
+    const marker = path.join(path.dirname(binary), "manifest.json")
+    if (!existsSync(marker)) return undefined
+    const parsed = JSON.parse(readFileSync(marker, "utf8")) as { id?: string; version?: string }
+    if (parsed.id !== id || !parsed.version) return undefined
+    return parsed.version
+  } catch {
+    return undefined
+  }
+}
+
+function pinnedVersion(id: DependencyID): string {
+  if (id === "wireproxy") return WIREPROXY_VERSION
+  if (id === "wgcf") return WGCF_VERSION
+  if (id === "tor") return TOR_VERSION
+  return IMPERSONATE_VERSION
+}
+
+function dependencyReport(
+  id: DependencyID,
+  name: string,
+  installedHint: string,
+  missingDetail: string,
+): Dependency {
+  const resolved = resolveDependency(id)
+  const envName = dependencyEnv[id]
+  if ("reason" in resolved) {
+    if (resolved.reason === "disabled") {
+      return {
+        id,
+        name,
+        installed: false,
+        detail: `${name} is disabled by ${envName}=${resolved.envValue ?? ""}; opencode.ai requests use native fetch.`,
+        hint: `Unset ${envName} or point it at an existing ${name} binary to enable TLS impersonation.`,
+      }
+    }
+    if (resolved.reason === "invalid-env") {
+      return {
+        id,
+        name,
+        installed: false,
+        detail: `${envName} points to ${resolved.envValue ?? ""}, which does not exist (explicit override fails closed).`,
+        hint: `Fix or unset ${envName}; LarpCode does not fall back to another binary while it is set.`,
+      }
+    }
+    return {
+      id,
+      name,
+      installed: false,
+      detail: missingDetail,
+      hint:
+        `${missingDetail} LarpCode auto-installs pinned ${name} ${pinnedVersion(id)} on setup; ` +
+        `you can also set ${envName}${id === "impersonate" ? ' (or "" / 0 / none to disable)' : ""} or install it manually.`,
+    }
+  }
+  const marker = resolved.source === "managed" ? managedMarkerVersion(id, resolved.path) : undefined
+  return {
+    id,
+    name,
+    version: marker ?? pinnedVersion(id),
+    installed: true,
+    path: resolved.path,
+    detail: `${resolved.path} (${resolved.source})`,
+    hint: installedHint,
+  }
+}
+
 export function inspect(): Report {
-  const linux = process.platform === "linux"
-  const warp = findWarp()
-  const tor = findTor()
-  const impersonate = findImpersonate()
+  const wireproxy = dependencyReport(
+    "wireproxy",
+    "wireproxy",
+    "Cloudflare WARP traffic uses the bundled userspace tunnel.",
+    "wireproxy was not found (bundled, managed install, or PATH).",
+  )
+  const wgcf = dependencyReport(
+    "wgcf",
+    "wgcf",
+    "WARP registration and profile generation use the bundled wgcf.",
+    "wgcf was not found (bundled, managed install, or PATH).",
+  )
+  const tor = dependencyReport(
+    "tor",
+    "Tor",
+    "Tor routing uses the bundled Tor Expert Bundle and stops with LarpCode.",
+    "Tor was not found (bundled, managed install, or PATH).",
+  )
+  const impersonate = dependencyReport(
+    "impersonate",
+    "curl-impersonate",
+    "opencode.ai requests carry a browser TLS fingerprint.",
+    "curl-impersonate was not found (bundled, managed install, or PATH).",
+  )
+  const dependencies = [wireproxy, wgcf, tor, impersonate]
   const proxy = proxyValue()
-  const dependencies: Dependency[] = [
-    {
-      id: "warp",
-      name: "Cloudflare WARP",
-      installed: Boolean(warp),
-      path: warp,
-      detail: warp ?? "You don't have Cloudflare WARP installed (warp-cli not found).",
-      hint: warp
-        ? "Auto-rotate can reset your egress IP through WARP."
-        : linux
-          ? "Optional. Install Cloudflare WARP to rotate your egress IP automatically (AUR `cloudflare-warp-bin` on Arch x86_64; there is no official Arch or aarch64 package and the daemon needs systemd, so on Arch Linux ARM / proot just skip it)."
-          : "Install it from https://1.1.1.1/ to rotate your egress IP automatically.",
-    },
-    {
-      id: "tor",
-      name: "Tor",
-      installed: Boolean(tor),
-      path: tor,
-      detail: tor ?? "Tor was not found (bundled or on PATH).",
-      hint: tor
-        ? "Deep resets can rotate a Tor circuit when Tor routing is enabled."
-        : linux
-          ? "Optional. Deep resets cannot rotate a Tor circuit. Install it with `sudo pacman -S tor` on Arch / Arch Linux ARM, or set LARPCODE_TOR_BIN."
-          : "Optional. Deep resets cannot rotate a Tor circuit; WARP rotation still works. Install tor, set LARPCODE_TOR_BIN, or use the desktop build.",
-    },
-    {
-      id: "impersonate",
-      name: "curl-impersonate",
-      installed: Boolean(impersonate),
-      path: impersonate,
-      detail: impersonate ?? "curl-impersonate was not found (bundled or on PATH).",
-      hint: impersonate
-        ? "opencode.ai requests carry a browser TLS fingerprint."
-        : linux
-          ? "Optional. opencode.ai requests fall back to the native TLS fingerprint. On Arch the AUR package is x86_64-only; on aarch64 download the `aarch64-linux-gnu` tarball from github.com/lexiforest/curl-impersonate releases and put `curl-impersonate` in ~/.local/bin (or set LARPCODE_CURL_IMPERSONATE)."
-          : "Optional. opencode.ai requests fall back to the native TLS fingerprint; install curl-impersonate or use the desktop build, which bundles it.",
-    },
-  ]
   return {
     dependencies,
     proxy: proxy ? { configured: true, value: redactProxy(proxy) } : { configured: false },
@@ -166,4 +297,121 @@ export function isFile(file: string): boolean {
   } catch {
     return false
   }
+}
+
+export type DependencyMode = "direct" | "warp" | "tor" | "unknown"
+
+export type DependencyFailureInput = {
+  readonly mode?: string
+  readonly step?: string
+  readonly error?: string
+}
+
+export type DependencyNotice = {
+  readonly mode: DependencyMode
+  readonly step?: string
+  readonly ids: readonly EgressDependencyID[]
+  readonly names: readonly string[]
+  readonly message: string
+  readonly hint: string
+}
+
+/** Dependencies required before a mode can start a tunnel. */
+export function requiredDependencies(mode: string | undefined): EgressDependencyID[] {
+  if (mode === "warp") return ["wireproxy", "wgcf"]
+  if (mode === "tor") return ["tor"]
+  return []
+}
+
+/** Missing dependencies for a mode, in dependency-report order. */
+export function missingDependenciesFor(mode: string | undefined, report: Report = inspect()): Dependency[] {
+  const required = requiredDependencies(mode)
+  if (required.length === 0) return []
+  return report.dependencies.filter(
+    (dependency) => dependency.id !== "impersonate" && required.includes(dependency.id) && !dependency.installed,
+  )
+}
+
+const DEPENDENCY_ERROR_PATTERNS = [
+  /missing (?:warp )?dependenc/i,
+  /\b(?:wireproxy|wgcf|tor)(?: binary)? was not found\b/i,
+  /was not found \(bundled/i,
+  /not found \(bundled, managed/i,
+  /could not install (?:wireproxy|wgcf|tor|tor expert bundle)/i,
+  /no (?:wireproxy|wgcf|tor) build is available/i,
+  /(?:warp|tor) is not available (?:on|for) /i,
+]
+
+/** Whether a failure step/error means a tunnel dependency is missing or could not be installed. */
+export function isDependencyFailure(
+  input: string | { readonly step?: string; readonly error?: string } | undefined,
+): boolean {
+  const value = typeof input === "string" ? { error: input } : (input ?? {})
+  const step = value.step?.trim().toLowerCase()
+  if (step === "dependency" || step?.startsWith("install-")) return true
+  const error = value.error?.trim() ?? ""
+  if (!error) return false
+  return DEPENDENCY_ERROR_PATTERNS.some((pattern) => pattern.test(error))
+}
+
+function modeFromFailure(input: DependencyFailureInput, error: string): DependencyMode {
+  if (input.mode === "direct" || input.mode === "warp" || input.mode === "tor") return input.mode
+  const text = `${input.step ?? ""} ${error}`.toLowerCase()
+  if (text.includes("install-tor") || /\btor\b/.test(text)) return "tor"
+  if (text.includes("wireproxy") || text.includes("wgcf") || text.includes("warp")) return "warp"
+  return "unknown"
+}
+
+function joinNames(names: readonly string[]): string {
+  if (names.length <= 1) return names[0] ?? ""
+  if (names.length === 2) return `${names[0]} and ${names[1]}`
+  return `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`
+}
+
+/** Actionable user-facing notice for a dependency failure, or undefined for other failures. */
+export function dependencyFailureNotice(
+  input: DependencyFailureInput,
+  report: Report = inspect(),
+): DependencyNotice | undefined {
+  if (!isDependencyFailure(input)) return undefined
+  const mode = modeFromFailure(input, input.error ?? "")
+  const required = requiredDependencies(mode)
+  const isRequired = (dependency: Dependency): dependency is Dependency & { id: EgressDependencyID } =>
+    dependency.id !== "impersonate" && required.includes(dependency.id)
+  let missing: Dependency[] =
+    required.length > 0
+      ? report.dependencies.filter((dependency) => isRequired(dependency) && !dependency.installed)
+      : report.dependencies.filter((dependency) => dependency.id !== "impersonate" && !dependency.installed)
+  // If installation failed after the binary was detected (or the platform has
+  // no build at all), still name the dependencies the mode requires.
+  if (missing.length === 0 && required.length > 0) {
+    missing = report.dependencies.filter((dependency) => isRequired(dependency))
+  }
+  const names = missing.map((dependency) => dependency.name)
+  const ids = missing
+    .map((dependency) => dependency.id)
+    .filter((id): id is EgressDependencyID => id !== "impersonate")
+  const modeLabel = mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : undefined
+  const message =
+    names.length === 0
+      ? modeLabel
+        ? `Could not install the dependencies for ${modeLabel}.`
+        : "Could not install the required network dependencies."
+      : modeLabel
+        ? `${modeLabel} needs ${joinNames(names)}.`
+        : `Required network dependencies: ${joinNames(names)}.`
+  const pronoun = names.length === 1 ? "it" : names.length > 1 ? "them" : "the missing dependencies"
+  const hint = `Run \`larpcode egress setup\` to install ${pronoun}, or switch to Direct with \`larpcode egress mode direct\`.`
+  return {
+    mode,
+    ...(input.step ? { step: input.step } : {}),
+    ids,
+    names,
+    message,
+    hint,
+  }
+}
+
+export function formatDependencyNotice(notice: DependencyNotice): string {
+  return [`Network dependency: ${notice.message}`, `  ${notice.hint}`].join("\n")
 }

@@ -170,14 +170,16 @@ function applyThemeCss(theme: DesktopTheme, themeId: string, mode: "light" | "da
   // A theme whose base resolves to `transparent` is asking the window to show
   // what is behind it. Painting the html element opaque here fills the whole
   // compositor surface and defeats `transparent: true` on the BrowserWindow,
-  // because the renderer's inline style outranks every stylesheet.
+  // because the renderer's inline style outranks every stylesheet. Everywhere
+  // else, paint the theme's own base so the window and overscroll match it.
+  const background = String(tokens["background-base"])
   document.documentElement.style.backgroundColor =
-    String(tokens["background-base"]) === "transparent" ? "transparent" : isDark ? "#080808" : "#fafafa"
+    background === "transparent" ? "transparent" : background || (isDark ? "#080808" : "#fafafa")
 
-  // Update theme-color meta tag to match light/dark mode
+  // Update theme-color meta tag to match the theme base
   const meta = document.querySelector('meta[name="theme-color"]')
 
-  if (meta) meta.setAttribute("content", isDark ? "#080808" : "#fafafa")
+  if (meta) meta.setAttribute("content", background === "transparent" || !background ? (isDark ? "#080808" : "#fafafa") : background)
 }
 
 function cacheThemeVariants(theme: DesktopTheme) {

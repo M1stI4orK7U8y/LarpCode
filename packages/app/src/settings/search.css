@@ -24,11 +24,24 @@
   color: var(--v2-icon-icon-base);
 }
 
+.settings-search-field {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+
 .settings-search [data-component="text-input-v2"] {
   width: 100%;
+  height: 36px;
   flex-shrink: 0;
+  padding-inline-end: 12px;
+  border-radius: 6px;
   background: transparent;
   box-shadow: none;
+}
+
+.settings-search [data-slot="text-input-v2-leading-icon"] {
+  padding-inline-start: 12px;
 }
 
 .settings-search [data-component="text-input-v2"]:is(:hover, :focus-within):not([data-disabled]),

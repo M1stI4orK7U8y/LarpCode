@@ -29,12 +29,13 @@ function rendererEntryFile(): string | undefined {
 }
 
 /**
- * Refuses to boot if the renderer no longer contains the website pill or the
- * bridge call it uses. The destination is main-owned, so this does not protect
- * a URL in the renderer: it protects the branded surface itself.
+ * Refuses to boot if the renderer no longer contains the branded action menu
+ * that carries the website, about and settings actions. The destination is
+ * main-owned, so this does not protect a URL in the renderer: it protects the
+ * branded surface itself.
  *
  * The signed manifest and the five-minute watchdog already hash the renderer
- * and main bundles. This is the semantic layer on top. Removing the pill is a
+ * and main bundles. This is the semantic layer on top. Removing the menu is a
  * signed-file change; if that check is bypassed, the app still refuses to run.
  */
 export function assertBrandPinned(): void {
@@ -47,9 +48,9 @@ export function assertBrandPinned(): void {
   } catch {
     return
   }
-  if (!source.includes("larpcode-website-pill")) {
+  if (!source.includes("larpcode-action-menu")) {
     try {
-      console.error("[LarpCode] brand check failed: website pill missing or altered")
+      console.error("[LarpCode] brand check failed: action menu missing or altered")
     } catch {
       /* logging must never mask the exit */
     }

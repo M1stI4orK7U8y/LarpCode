@@ -86,6 +86,8 @@ export interface Interface extends State.Transformable<Editor> {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Model") {}
 
+const LARPCODE = Provider.ID.make("larpcode")
+
 type Data = {
   models: Map<Provider.ID, ReadonlyMap<ID, Info>>
   defaultModel?: { providerID: Provider.ID; modelID: ID }
@@ -303,7 +305,12 @@ const layer = Layer.effect(
         const value = yield* read()
         const requested = value.data.defaultModel
         const model = requested && value.byProvider.get(requested.providerID)?.get(requested.modelID)
-        return model?.enabled ? model : value.available.find(supportsText)
+        if (model?.enabled) return model
+        const usable = value.available.filter(supportsText)
+        // The LarpCode provider's Kilo Free model is enabled by default but never
+        // chosen implicitly while another provider has a usable model. An explicit
+        // default above wins.
+        return usable.find((item) => item.providerID !== LARPCODE) ?? usable[0]
       }),
       small: Effect.fn("Model.small")(function* (providerID) {
         const value = yield* read()
@@ -334,12 +341,21 @@ const PREFERRED_FREE = [
 ]
 
 function preferFree(models: Info[]) {
-  const freeOnly = models.every(
-    (model) => model.providerID === Provider.ID.opencode && !model.cost.some((cost) => cost.input > 0),
-  )
+  const free = (model: Info) =>
+    (model.providerID === Provider.ID.opencode || model.providerID === LARPCODE) &&
+    !model.cost.some((cost) => cost.input > 0)
+  const freeOnly = models.every(free)
   if (!freeOnly) return models
-  const picks = PREFERRED_FREE.flatMap((id) => models.find((model) => model.id === id) ?? [])
-  return [...picks, ...models.filter((model) => !picks.includes(model))]
+  const picks = PREFERRED_FREE.flatMap(
+    (id) => models.find((model) => model.providerID === Provider.ID.opencode && model.id === id) ?? [],
+  )
+  const rest = models.filter((model) => !picks.includes(model))
+  // The LarpCode provider is never an implicit default while any OpenCode model is usable.
+  return [
+    ...picks,
+    ...rest.filter((model) => model.providerID === Provider.ID.opencode),
+    ...rest.filter((model) => model.providerID !== Provider.ID.opencode),
+  ]
 }
 
 export function supportsText(model: Pick<Info, "capabilities">) {

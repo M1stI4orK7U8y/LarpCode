@@ -117,6 +117,7 @@ await writeFile(
     url: server.url.toString(),
     pid: process.pid,
     password: "private",
+    executable: process.execPath,
   }),
   { mode: 0o600 },
 )

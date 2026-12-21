@@ -1,7 +1,7 @@
 import { createSimpleContext } from "@opencode/ui/context"
 import { base64Encode } from "@opencode/util/encode"
 import { useParams } from "@solidjs/router"
-import { batch, createEffect, createMemo, createRoot, createSignal, onCleanup, untrack } from "solid-js"
+import { batch, createEffect, createMemo, createRoot, createSignal, onCleanup, untrack, useContext } from "solid-js"
 import { Predicate, Schema, SchemaGetter } from "effect"
 import { useModels } from "@/providers/models/models"
 import { useSettings } from "@/settings/model"
@@ -305,7 +305,11 @@ function copyChoice(choice: ModelChoice): ModelChoice {
   return { providerID: choice.providerID, modelID: choice.modelID, variant: { ...choice.variant } }
 }
 
-export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+export const {
+  use: useLocal,
+  provider: LocalProvider,
+  context: LocalContext,
+} = createSimpleContext({
   name: "Local",
   init: () => {
     const params = useParams()
@@ -391,14 +395,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     }
 
     const defaultModel = () => {
-      for (const provider of providers.connected()) {
-        const first = Object.values(provider.models)[0]
+      const pick = (skipLarpcode: boolean) => {
+        for (const provider of providers.connected()) {
+          if (skipLarpcode && provider.id === "larpcode") continue
+          const first = Object.values(provider.models)[0]
 
-        if (!first) continue
-        const model = { providerID: provider.id, modelID: first.id }
+          if (!first) continue
+          const model = { providerID: provider.id, modelID: first.id }
 
-        if (validModel(model)) return model
+          if (validModel(model)) return model
+        }
       }
+
+      return pick(true) ?? pick(false)
     }
 
     const fallback = createMemo(() => firstModel(configuredModel, recentModel, defaultModel))
@@ -729,6 +738,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     return result
   },
 })
+
+/** Read the Local context when one is mounted; Settings and dialogs live outside it. */
+export const tryUseLocal = () => useContext(LocalContext)
 
 export type ModelSelection = Omit<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview"> &
   Partial<Pick<ReturnType<typeof useLocal>["model"], "trackSessionCommit" | "preview">>

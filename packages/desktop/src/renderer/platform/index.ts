@@ -27,6 +27,12 @@ export function createDesktopPlatform(api: ElectronAPI, windowState: DesktopWind
     exportDebugLogs: () => api.exportDebugLogs(),
     setForceFocus: (enabled) => api.setForceFocus(enabled),
     recordFatalRendererError: (error) => api.recordFatalRendererError(error),
+    opencodeImport: {
+      list: () => api.listOpenCodeSessions(),
+      prepare: (input) => api.prepareOpenCodeSession(input),
+      page: (input) => api.readOpenCodeSessionPage(input),
+      release: (token) => api.releaseOpenCodeSession(token),
+    },
     restart: async () => api.relaunch(),
     notify: createDesktopNotify(api),
     fetch: (input, init) => {
@@ -54,6 +60,21 @@ export function createDesktopPlatform(api: ElectronAPI, windowState: DesktopWind
     checkAppExists: async (appName) => {
       return api.checkAppExists(appName)
     },
+    egressProxy: {
+      get: () => window.electron.larpcode.egressProxyStatus(),
+      onChange: (callback) => window.electron.larpcode.onEgressProxy(callback),
+      retry: () => window.electron.larpcode.egressProxyRetry(),
+    },
+    larpcode: {
+      updateStatus: () => window.electron.larpcode.updateStatus(),
+      installUpdate: () => window.electron.larpcode.installUpdate(),
+      confirmUpdate: (info) => window.electron.larpcode.confirmUpdate(info),
+      onUpdateReady: (callback) => window.electron.larpcode.onUpdateReady(callback),
+      openWebsite: () => window.electron.larpcode.openWebsite(),
+      appVersion: () => window.electron.larpcode.appVersion(),
+    },
+    openExternal: (url) => api.openExternal(url),
+    openBrowser: (url) => api.openBrowser(url),
     plugins: createPluginBridge(),
   }
 }

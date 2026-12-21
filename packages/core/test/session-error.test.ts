@@ -86,7 +86,7 @@ describe("toSessionError", () => {
     expect(toSessionError(free)).toEqual({
       type: "provider.free-limit",
       message:
-        "opencode.ai's shared free pool is refusing requests. This is not your local usage. LarpCode falls back automatically when enabled; retry or switch models.",
+        "opencode.ai's shared free pool is refusing requests. This is not your local usage. Retry or switch models.",
       status: 429,
       response: { body: JSON.stringify(freeBody) },
       retryAfterMs: 3_600_000,

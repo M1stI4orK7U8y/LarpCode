@@ -1,4 +1,5 @@
 import { NodeServices } from "@effect/platform-node"
+import { Global } from "@opencode/util/global"
 import { Effect } from "effect"
 import { Command } from "effect/cli"
 import { Commands } from "../../src/commands/commands"
@@ -36,5 +37,6 @@ await Effect.runPromise(
         }),
     }),
     Effect.provide(NodeServices.layer),
+    Effect.provideService(Global.Service, Global.make()),
   ),
 )

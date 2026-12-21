@@ -11,6 +11,9 @@ import { consoleProviderGroup } from "@/providers/catalog/console"
 import { useIntegrations } from "@/providers/catalog/integrations"
 import { createEffect, createMemo, createSignal, on, untrack, type Component, For, type JSX, Show } from "solid-js"
 import { useLanguage } from "@/runtime/i18n/language"
+import { useModels } from "@/providers/models/models"
+import { LARPCODE_DETAILS_URL } from "@/providers/models/provider-group"
+import { ExternalLink } from "@/runtime/platform/external-link"
 import { useServerSDK } from "@/runtime/server/client"
 import { formatServerError } from "@/runtime/server/errors"
 import { CONSOLE_INTEGRATION } from "@/providers/connect/dialog-machine"
@@ -56,6 +59,7 @@ export const SettingsProviders: Component<{
   const language = useLanguage()
   const serverSdk = useServerSDK()
   const providers = useProviders(() => props.directory)
+  const models = useModels()
   const integrations = useIntegrations(() => props.directory)
   const providerConnect = useProviderConnectController()
   const accountActions = useProviderAccountActions(() => props.directory)
@@ -333,7 +337,7 @@ export const SettingsProviders: Component<{
     const name = () => menuProps.name ?? menuProps.provider.name
     const renaming = () => accounts().find((account) => account.id === accountView().renaming)
 
-    return (
+  return (
       <Show
         when={renaming()}
         fallback={
@@ -441,6 +445,11 @@ export const SettingsProviders: Component<{
     )
   }
 
+  const useLarpcode = () => {
+    models.setVisibility({ providerID: "larpcode", modelID: "free" }, true)
+    models.recent.push({ providerID: "larpcode", modelID: "free" })
+  }
+
   return (
     <>
       <div class="settings-tab-header">
@@ -469,6 +478,9 @@ export const SettingsProviders: Component<{
                     <Show
                       when={managedGroup()}
                       fallback={
+                        <Show
+                          when={item.id === "larpcode"}
+                          fallback={
                         <div class="settings-provider-row group">
                           <div class="settings-provider-lead">
                             <ProviderModelIcon provider={item} class="settings-provider-icon shrink-0" />
@@ -511,6 +523,51 @@ export const SettingsProviders: Component<{
                             <AccountMenu provider={item} />
                           </Show>
                         </div>
+                          }
+                        >
+                          <div class="settings-provider-row settings-provider-larpcode group">
+                            <div class="settings-provider-lead">
+                              <ProviderModelIcon provider={item} class="settings-provider-icon shrink-0" />
+                              <div class="settings-provider-copy">
+                                <div class="settings-provider-main">
+                                  <span class="settings-provider-name truncate">{item.name}</span>
+                                  <Badge>{language.t("dialog.provider.larpcode.badge")}</Badge>
+                                  <Badge>
+                                    {Object.keys(item.models).length > 0
+                                      ? language.t("settings.providers.larpcode.ready")
+                                      : language.t("settings.providers.larpcode.unavailable")}
+                                  </Badge>
+                                </div>
+                                <p class="settings-provider-description">
+                                  {language.t("settings.providers.larpcode.noKey")} ·{" "}
+                                  {language.t("settings.providers.larpcode.poweredBy")}
+                                </p>
+                                <p class="settings-provider-description">
+                                  {language.t("settings.providers.larpcode.privacy")}{" "}
+                                  <ExternalLink
+                                    href={LARPCODE_DETAILS_URL}
+                                    class="text-v2-text-text-muted no-underline hover:text-v2-text-text-base"
+                                  >
+                                    {language.t("settings.providers.larpcode.details")}
+                                  </ExternalLink>
+                                </p>
+                                <Show when={Object.keys(item.models).length === 0}>
+                                  <p class="settings-provider-description">
+                                    {language.t("settings.providers.larpcode.unavailableHint")}
+                                  </p>
+                                </Show>
+                              </div>
+                            </div>
+                            <Button
+                              size="normal"
+                              variant="neutral"
+                              disabled={Object.keys(item.models).length === 0}
+                              onClick={useLarpcode}
+                            >
+                              {language.t("settings.providers.larpcode.use")}
+                            </Button>
+                          </div>
+                        </Show>
                       }
                     >
                       {(group) => (

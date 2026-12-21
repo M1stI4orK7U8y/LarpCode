@@ -2,7 +2,7 @@
 
 import { $ } from "bun"
 import { createHash } from "node:crypto"
-import { mkdir, rm } from "fs/promises"
+import { chmod, cp, mkdir, readFile, rm, stat } from "node:fs/promises"
 import path from "path"
 import { Script } from "@opencode/script"
 import { embed } from "@opencode/script/highlights"
@@ -256,7 +256,58 @@ export default { path: file, version: ${JSON.stringify(opencodePty.version)}, sh
       2,
     ),
   )
+  await stageImpersonateDeps(item, path.join(outdir, name), name)
   await verifyArtifact(path.join(outdir, name))
+}
+
+// Standalone CLI outputs ship the pinned curl-impersonate binary and its
+// license beside bin/ so the shared dependency resolver finds them via
+// deps/impersonate relative to the executable. Distribution builds
+// (LARPCODE_CLI_DISTRIBUTION=1) require the matching staged target; local
+// builds skip when nothing is staged and fall back to managed/PATH lookup.
+async function stageImpersonateDeps(item: (typeof allTargets)[number], targetDir: string, target: string) {
+  const sourceDir = path.join(dir, "..", "..", "installer", "deps", "impersonate")
+  const binaryName = item.os === "win32" ? "curl-impersonate.exe" : "curl-impersonate"
+  const sourceBinary = path.join(sourceDir, binaryName)
+  const strict = process.env.LARPCODE_CLI_DISTRIBUTION === "1"
+  const isFile = async (file: string) =>
+    stat(file).then(
+      (info) => info.isFile(),
+      () => false,
+    )
+  if (!(await isFile(sourceBinary))) {
+    if (strict) {
+      throw new Error(
+        `Bundled curl-impersonate is missing for ${target}: ${sourceBinary}. ` +
+          "Run `bun run script/fetch-installer-deps.ts --target=<target>` before building the standalone CLI.",
+      )
+    }
+    return
+  }
+  const image = NativeArch.images(await readFile(sourceBinary))[0]
+  const os =
+    image?.format === "PE" ? "win32" : image?.format === "ELF" ? "linux" : image?.format === "Mach-O" ? "darwin" : undefined
+  const matches = image?.offset === 0 && os === item.os && image.arches.includes(item.arch)
+  if (!matches) {
+    if (strict) {
+      throw new Error(
+        `Staged curl-impersonate at ${sourceBinary} does not match ${target} ` +
+          `(detected ${os ?? "unknown"}/${image?.arches.join("+") ?? "unknown"}). ` +
+          "Run `bun run script/fetch-installer-deps.ts --target=<target>` before building the standalone CLI.",
+      )
+    }
+    return
+  }
+  const sourceLicense = path.join(sourceDir, "LICENSE")
+  const license = await stat(sourceLicense).catch(() => undefined)
+  if (!license?.isFile() || license.size === 0) {
+    throw new Error(`Bundled curl-impersonate LICENSE is missing or empty: ${sourceLicense}`)
+  }
+  const destination = path.join(targetDir, "deps", "impersonate")
+  await mkdir(destination, { recursive: true })
+  await cp(sourceBinary, path.join(destination, binaryName))
+  await cp(sourceLicense, path.join(destination, "LICENSE"))
+  if (item.os !== "win32") await chmod(path.join(destination, binaryName), 0o755)
 }
 
 async function compileExecutable(item: (typeof allTargets)[number]) {

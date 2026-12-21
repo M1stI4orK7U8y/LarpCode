@@ -52,6 +52,9 @@ export const DialogManageModels: Component = () => {
     sortBy: (a, b) => a.name.localeCompare(b.name),
     groupBy: (x) => x.provider.id,
     sortGroupsBy: (a, b) => {
+      if (a.category === "larpcode" && b.category !== "larpcode") return -1
+
+      if (b.category === "larpcode" && a.category !== "larpcode") return 1
       const aRank = popularProviders.indexOf(a.category)
       const bRank = popularProviders.indexOf(b.category)
       const aPopular = aRank >= 0

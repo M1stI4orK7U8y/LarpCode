@@ -9,8 +9,8 @@ const Manifest = Schema.fromJsonString(Schema.Struct({ version: Schema.NonEmptyS
 
 export type Channel = "local" | "dev" | "beta" | "prod"
 
-// LarpCode: accept "local" and make it the default so User-Agent matches the
-// standalone CLI build and we get the looser free-tier bucket at opencode.ai.
+// LarpCode: accept "local" and make it the default so the User-Agent matches
+// the standalone CLI build.
 export function resolveChannel(): Channel {
   const raw = process.env.OPENCODE_CHANNEL
 

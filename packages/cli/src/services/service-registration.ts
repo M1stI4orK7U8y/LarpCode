@@ -27,6 +27,7 @@ export const register = Effect.fnUntraced(function* (options: {
     url: HttpServer.formatAddress(options.address),
     pid: process.pid,
     password: options.password,
+    executable: process.execPath,
   }
   const encoded = yield* encodeInfo(info)
   const current = fs.readFileString(options.file).pipe(Effect.flatMap(decodeInfo))
@@ -35,7 +36,8 @@ export const register = Effect.fnUntraced(function* (options: {
     found.version === info.version &&
     found.url === info.url &&
     found.pid === info.pid &&
-    found.password === info.password
+    found.password === info.password &&
+    found.executable === info.executable
   yield* fs
     .writeFileString(temp, encoded, { mode: 0o600 })
     .pipe(

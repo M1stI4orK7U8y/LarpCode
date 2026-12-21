@@ -1,0 +1,21 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`renders LARPCODE with a one-column gap at width 44 1`] = `
+"█     ██  ███  ███   ███  ██  ███  ████
+█    █  █ █  █ █  █ █    █  █ █  █ █
+█    ████ ███  ███  █    █  █ █  █ ███
+████ █  █ █  █ █     ███  ██  ███  ████"
+`;
+
+exports[`renders LARPCODE with a one-column gap at width 80 1`] = `
+"█     ██  ███  ███   ███  ██  ███  ████
+█    █  █ █  █ █  █ █    █  █ █  █ █
+█    ████ ███  ███  █    █  █ █  █ ███
+████ █  █ █  █ █     ███  ██  ███  ████"
+`;
+
+exports[`renders the compact L at width 20 1`] = `
+"█
+█
+████"
+`;

@@ -1,0 +1,262 @@
+import { Bus } from "@opencode/core/bus"
+import {
+  clearBurnedEgressIps,
+  getBurnedIps,
+  getClientDescriptor,
+  getEgressState,
+  getIpUsage,
+  getRotationHistory,
+  previewEgressRoute,
+  readinessEgress,
+  rotateEgress,
+  setupEgress,
+  shutdownEgressService,
+  startEgressService,
+  stopEgress,
+  testEgress,
+} from "@opencode/core/larpcode-egress"
+import { LarpcodeEvent } from "@opencode/schema/larpcode-event"
+import { publicEgressState, subscribeEgress, type EgressSnapshot } from "@opencode/util/larpcode-egress-state"
+import { Effect, Option, Queue, Schema } from "effect"
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
+import { ServerAuth } from "../auth"
+import { authorizedRequest, unauthorizedResponse } from "../middleware/authorization"
+import { larpcodePreflight } from "./larpcode-reset"
+
+function json(body: unknown, status?: number) {
+  return HttpServerResponse.jsonUnsafe(body, status === undefined ? undefined : { status })
+}
+
+function loopbackRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  return Option.match(request.remoteAddress, {
+    onNone: () => true,
+    onSome: (address) => {
+      const host = address.replace(/^::ffff:/i, "").toLowerCase()
+      return host === "::1" || host === "127.0.0.1" || host.startsWith("127.")
+    },
+  })
+}
+
+function authorize(request: HttpServerRequest.HttpServerRequest, config: ServerAuth.Info) {
+  if (!ServerAuth.required(config)) return Effect.succeed(true)
+  return authorizedRequest(request, config)
+}
+
+function eventState(snapshot: EgressSnapshot): Schema.Json {
+  return JSON.parse(JSON.stringify(publicEgressState(snapshot))) as Schema.Json
+}
+
+export const LarpcodeEgressLayer = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    const auth = yield* ServerAuth.Config
+
+    const queue = yield* Queue.unbounded<EgressSnapshot>()
+    const unsubscribe = subscribeEgress((snapshot) => Queue.offerUnsafe(queue, snapshot))
+    yield* Effect.addFinalizer(() => Effect.sync(unsubscribe))
+    yield* Effect.forkScoped(
+      Effect.gen(function* () {
+        while (true) {
+          const snapshot = yield* Queue.take(queue)
+          yield* bus.publish(LarpcodeEvent.EgressUpdated, { state: eventState(snapshot) })
+        }
+      }).pipe(
+        Effect.catchCause((cause) => Effect.logError("larpcode egress event publish failed", { cause })),
+      ),
+    )
+
+    yield* Effect.promise(() => startEgressService())
+    yield* Effect.addFinalizer(() => Effect.promise(() => shutdownEgressService()))
+
+    const guard = (request: HttpServerRequest.HttpServerRequest, options: { readonly loopback?: boolean } = {}) =>
+      Effect.gen(function* () {
+        if (!(yield* authorize(request, auth))) return unauthorizedResponse(request)
+        if (options.loopback && !loopbackRequest(request))
+          return json({ ok: false, error: "The egress client descriptor is only available on loopback." }, 403)
+        return undefined
+      })
+
+    yield* router.add("OPTIONS", "/_larpcode/egress", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/client", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/setup", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/test", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/rotate", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/stop", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/readiness", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/preview", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/probe", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/history", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/log", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/burned/clear", larpcodePreflight)
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        return json({ ok: true, state: getEgressState() })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/client",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request, { loopback: true })
+        if (rejected) return rejected
+        return json({ ok: true, ...getClientDescriptor() })
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/setup",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const result = yield* Effect.promise(() => setupEgress())
+        return json(result)
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/test",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const parsed = yield* Effect.result(request.json)
+        const input =
+          parsed._tag === "Success" && parsed.success !== null && typeof parsed.success === "object" && !Array.isArray(parsed.success)
+            ? (parsed.success as Record<string, unknown>)
+            : {}
+        const target = typeof input.url === "string" && input.url.trim() ? input.url.trim() : undefined
+        const result = yield* Effect.promise(() => testEgress(target))
+        return json(result)
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/rotate",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const outcome = yield* Effect.promise(() => rotateEgress(undefined, { manual: true }))
+        return json({
+          ok: outcome.status !== "failed",
+          state: getEgressState(),
+          outcome,
+          error: outcome.error,
+        })
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/stop",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const result = yield* Effect.promise(() => stopEgress())
+        return json(result)
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/readiness",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        return json({ ok: true, ...readinessEgress() })
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/preview",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const parsed = yield* Effect.result(request.json)
+        const input =
+          parsed._tag === "Success" && parsed.success !== null && typeof parsed.success === "object" && !Array.isArray(parsed.success)
+            ? (parsed.success as Record<string, unknown>)
+            : {}
+        if (typeof input.url !== "string" || !input.url.trim())
+          return json({ ok: false, error: "url is required" }, 400)
+        const preview = previewEgressRoute(input.url.trim())
+        return json(preview, preview.ok ? 200 : 400)
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/probe",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const parsed = yield* Effect.result(request.json)
+        const input =
+          parsed._tag === "Success" && parsed.success !== null && typeof parsed.success === "object" && !Array.isArray(parsed.success)
+            ? (parsed.success as Record<string, unknown>)
+            : {}
+        const target = typeof input.url === "string" ? input.url.trim() : ""
+        if (!target) return json({ ok: false, error: "url is required" }, 400)
+        const result = yield* Effect.promise(() => testEgress(target))
+        return json({ ok: result.ok, state: result.state, probe: result.probe, error: result.error })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/history",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        return json({
+          ok: true,
+          rotations: getRotationHistory(50),
+          burned: getBurnedIps(),
+          usage: getIpUsage(),
+        })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/log",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        return json({ ok: true, entries: getEgressState().requestLog ?? [] })
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/burned/clear",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        clearBurnedEgressIps()
+        return json({ ok: true, state: getEgressState(), burned: getBurnedIps() })
+      }),
+    )
+
+  }),
+)

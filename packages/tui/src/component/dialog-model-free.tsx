@@ -5,7 +5,7 @@ import { useLocal } from "../context/local"
 import { useLocation } from "../context/location"
 import { modelPreferenceKey } from "../model-preference"
 import { DialogSelect } from "../ui/dialog-select"
-import { FavoriteMarker, ModelDetail, isFreeModel, prioritizeFavorites } from "./model-options"
+import { FavoriteMarker, LARPCODE_GROUP_LABEL, ModelDetail, isFreeModel, prioritizeFavorites } from "./model-options"
 
 /** Model picker for users without a connected provider, under the "new-designs" experiment. */
 export function DialogFreeModels(props: {
@@ -31,6 +31,8 @@ export function DialogFreeModels(props: {
         return {
           value,
           title: model.name,
+          description: model.providerID === "larpcode" ? LARPCODE_GROUP_LABEL : undefined,
+          category: model.providerID === "larpcode" ? LARPCODE_GROUP_LABEL : undefined,
           footer: isFavorite(value) ? <FavoriteMarker /> : undefined,
           detail: () => <ModelDetail model={model} price={false} />,
           onSelect: () => props.onSelect(model.providerID, model.id),
@@ -45,7 +47,10 @@ export function DialogFreeModels(props: {
     // Favorites first, then most recently used, then the server's order.
     const rank = (option: (typeof all)[number]) => recentRank.get(modelPreferenceKey(option.value)) ?? Infinity
     return prioritizeFavorites(
-      all.toSorted((a, b) => rank(a) - rank(b)),
+      all.toSorted(
+        (a, b) =>
+          rank(a) - rank(b) || Number(b.value.providerID === "larpcode") - Number(a.value.providerID === "larpcode"),
+      ),
       favoritePriority,
     )
   })

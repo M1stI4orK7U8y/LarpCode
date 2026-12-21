@@ -1,393 +1,1132 @@
+// App-scoped Cloudflare WARP tunnel management.
+//
+// The server's EgressService is the only owner: it registers a wgcf identity,
+// generates a wireproxy config with loopback-only HTTP CONNECT + SOCKS5
+// listeners and random credentials, starts wireproxy through the parent-death
+// supervisor, waits for the WireGuard handshake in wireproxy's log, and proves
+// readiness with a real trace through the proxy reporting warp=on + an exit IP.
+// No external WARP daemon, TUN, admin rights, or system network changes are
+// involved.
+
 import { execFile } from "node:child_process"
-import { appendFileSync, mkdirSync } from "node:fs"
-import { homedir } from "node:os"
-import path from "node:path"
-import { findWarp } from "./larpcode-dependencies.js"
+import { createServer } from "node:net"
+import { randomBytes } from "node:crypto"
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { findWgcf, findWireproxy } from "./larpcode-dependencies.js"
+import { installDependency } from "./larpcode-deps-install.js"
+import { larpcodeDataDir, rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
+import {
+  cleanupStalePid,
+  readPidRecord,
+  removePidFile,
+  spawnSupervisor,
+  stopSupervisedPid,
+  tailLogLines,
+  type SupervisorSpec,
+} from "./larpcode-egress-supervisor.js"
+import { WGCF_VERSION, WIREPROXY_VERSION, missingAssetMessage, resolveAsset } from "./larpcode-egress-manifest.js"
+import {
+  DEFAULT_WARP_ENDPOINT,
+  WARP_KEEPALIVE_SECS,
+  chooseWarpEndpoint,
+  clearRegistrationBackoff,
+  isRegistrationRateLimit,
+  noteRegistrationBackoff,
+  registrationBackoffRemaining,
+  tuneWarpProfile,
+  validWarpEndpoint,
+  warpEndpointPool,
+  REGISTRATION_BACKOFF_MS,
+} from "./larpcode-warp-pool.js"
 
-// Cloudflare WARP control used by both the automatic free-limit rotation and
-// the manual Reset action.
-//
-// The previous automatic path deleted the registration and created a new one
-// without ever reconnecting. WARP therefore stayed down, every request left on
-// the raw ISP address, and the rotation looked like it did nothing. This module
-// treats "connected" as the contract: every path either leaves WARP connected
-// or reports the exact step that failed.
-//
-// The sequence is deliberately ordered:
-//   1. make sure WARP is connected before measuring the "before" address;
-//   2. disconnect fully and wait for the daemon to report it;
-//   3. replace the free registration (or rotate tunnel keys when the account is
-//      not a free consumer registration);
-//   4. connect again and poll until the daemon reports Connected;
-//   5. probe the egress address and report whether it actually changed.
-//
-// `warp-cli connect` returns before the tunnel is usable, so every wait is a
-// poll on `warp-cli status`, never a fixed sleep.
+export type WarpInstalling = { id: string; name: string; version: string }
 
-export type WarpState = "connected" | "connecting" | "disconnected" | "unknown"
-
-export type WarpCycleOutcome =
-  | { status: "rotated"; ip_before: string; ip_after: string; steps: string[] }
-  | { status: "same_ip"; ip: string; ip_before: string; ip_after: string; steps: string[] }
-  | { status: "unverified"; ip_before: string | null; ip_after: string | null; steps: string[] }
-  | { status: "skipped"; reason: string }
-  | { status: "failed"; step: string; error: string; ip_before?: string | null; steps: string[] }
-
-export type WarpRotationOptions = {
-  /** Diagnostic sink. Defaults to <data>/opencode/log/larpcode-diag.log. */
-  log?: (line: string) => void
-  /** How long to wait for `warp-cli status` to report Connected. */
-  connectTimeoutMs?: number
-  /** How long to retry the egress probe after the tunnel reports Connected. */
-  probeTimeoutMs?: number
+export type WarpTunnel = {
+  readonly dir: string
+  readonly configPath: string
+  readonly pidFile: string
+  readonly logPath: string
+  readonly httpPort: number
+  readonly socksPort: number
+  readonly healthPort: number
+  readonly username: string
+  readonly password: string
+  readonly httpUrl: string
+  readonly socksUrl: string
+  readonly exitIp: string
 }
 
-type CommandResult = {
-  code: number
-  stdout: string
-  stderr: string
-  error?: string
+export type WarpSetupResult =
+  | { ok: true; tunnel: WarpTunnel }
+  | { ok: false; step: string; error: string; retryAfterMs?: number; logTail?: string[] }
+
+export type WarpRotationOutcome =
+  | { status: "rotated"; ip_before: string; ip_after: string; steps: string[]; tunnel?: WarpTunnel }
+  | { status: "same_ip"; ip: string; ip_before: string; ip_after: string; steps: string[]; tunnel?: WarpTunnel }
+  | { status: "unverified"; ip_before: string | null; ip_after: string | null; steps: string[]; tunnel?: WarpTunnel }
+  | {
+      status: "failed"
+      step: string
+      error: string
+      ip_before?: string | null
+      steps: string[]
+      retryAfterMs?: number
+      /** Present when the previous profile was restored and WARP is still on. */
+      tunnel?: WarpTunnel
+      /** True when the live tunnel was never stopped and is still on. */
+      keptPrevious?: boolean
+    }
+
+export type WarpSetupOptions = {
+  readonly owner?: string
+  readonly freshIdentity?: boolean
+  readonly skipDependencies?: boolean
+  readonly log?: (line: string) => void
+  readonly onInstalling?: (info: WarpInstalling | undefined) => void
+  readonly readyTimeoutMs?: number
+  readonly traceTimeoutMs?: number
+  readonly probeFetch?: typeof fetch
+  /** Override the first WARP anycast endpoint (host:port) to try. */
+  readonly endpoint?: string
+  /** Maximum endpoint candidates to try before reporting failure. */
+  readonly maxEndpointAttempts?: number
 }
 
-const CONNECT_TIMEOUT_MS = 45_000
-const PROBE_TIMEOUT_MS = 20_000
-const STATUS_TIMEOUT_MS = 10_000
-const COMMAND_TIMEOUT_MS = 25_000
-const ANSI = /\u001b\[[0-9;]*m/g
+const TRACE_TIMEOUT_MS = 15_000
+const TUNNEL_DEADLINE_MS = 10_000
+const HANDSHAKE_WAIT_MS = 5_500
+const HANDSHAKE_UNANSWERED_AFTER_MS = 5_000
+const IO_TIMEOUT_AFTER_MS = 7_000
+const TRACE_VERIFY_TIMEOUT_MS = 10_000
+const MAX_ENDPOINT_ATTEMPTS = 5
+const PORT_TAKEN_RETRY_DELAY_MS = 500
+const HANDSHAKE_RESPONSE_MARKER = "Received handshake response"
+const HANDSHAKE_FAILED_MARKER = "Handshake did not complete"
+const IO_TIMEOUT_MARKER = "i/o timeout"
+const PORT_TAKEN_MARKERS = ["address already in use", "Only one usage of each socket address"] as const
 
-function diagPath(): string {
-  const data = process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share")
-  return path.join(data, "opencode", "log", "larpcode-diag.log")
+function logTo(log: ((line: string) => void) | undefined, line: string): void {
+  if (log) log(line)
+  else writeDiag(line)
 }
 
-function defaultLog(line: string): void {
-  try {
-    const file = diagPath()
-    mkdirSync(path.dirname(file), { recursive: true })
-    appendFileSync(file, `${new Date().toISOString()} ${line}\n`, { encoding: "utf8" })
-  } catch {
-    /* diagnostics must never break rotation */
-  }
+export function warpStateDir(owner = "default"): string {
+  return join(larpcodeDataDir(), "egress", owner, "warp")
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function clean(value: string): string {
-  return value.replace(ANSI, "").trim()
-}
-
-function oneLine(value: string): string {
-  const text = clean(value).replace(/\r?\n/g, " | ")
-  return text.length > 240 ? `${text.slice(0, 240)}…` : text
-}
-
-function runWarp(warp: string, args: string[], timeoutMs = COMMAND_TIMEOUT_MS): Promise<CommandResult> {
+function run(
+  binary: string,
+  args: ReadonlyArray<string>,
+  timeoutMs = 45_000,
+): Promise<{ code: number; stdout: string; stderr: string; error?: string }> {
   return new Promise((resolve) => {
-    execFile(
-      warp,
-      ["--accept-tos", ...args],
-      { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, encoding: "utf8" },
-      (error, stdout, stderr) => {
-        const code =
-          error === null
-            ? 0
-            : typeof (error as { code?: unknown }).code === "number"
-              ? (error as { code: number }).code
-              : 1
-        resolve({
-          code,
-          stdout: clean(String(stdout ?? "")),
-          stderr: clean(String(stderr ?? "")),
-          error: error?.message,
-        })
-      },
-    )
+    try {
+      execFile(
+        binary,
+        [...args],
+        { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" },
+        (error, stdout, stderr) => {
+          const code =
+            error === null
+              ? 0
+              : typeof (error as { code?: unknown }).code === "number"
+                ? (error as { code: number }).code
+                : 1
+          resolve({
+            code,
+            stdout: String(stdout ?? "").trim(),
+            stderr: String(stderr ?? "").trim(),
+            error: error?.message,
+          })
+        },
+      )
+    } catch (error) {
+      resolve({
+        code: 1,
+        stdout: "",
+        stderr: "",
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   })
 }
 
-function parseStatus(raw: string): WarpState {
-  const text = clean(raw)
-  if (/Status update:\s*Connected/i.test(text) && !/Connecting/i.test(text)) return "connected"
-  if (/Status update:\s*Connecting/i.test(text) || /Performing connectivity checks/i.test(text)) return "connecting"
-  if (/Status update:\s*Disconnected/i.test(text)) return "disconnected"
-  return "unknown"
+function clean(value: string): string {
+  return value.replace(/\u001b\[[0-9;]*m/g, "").trim()
 }
 
-export type WarpStatus = {
-  state: WarpState
-  raw: string
+export function pickFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const port = typeof address === "object" && address ? address.port : 0
+      server.close(() => resolve(port))
+    })
+  })
 }
 
-export async function readWarpStatus(): Promise<WarpStatus | undefined> {
-  const warp = findWarp()
-  if (!warp) return undefined
-  const result = await runWarp(warp, ["status"], STATUS_TIMEOUT_MS)
-  const raw = result.stdout || result.stderr
-  return { state: parseStatus(raw), raw: oneLine(raw) }
-}
-
-async function readStatus(warp: string): Promise<WarpStatus> {
-  const result = await runWarp(warp, ["status"], STATUS_TIMEOUT_MS)
-  const raw = result.stdout || result.stderr
-  return { state: parseStatus(raw), raw: oneLine(raw) }
-}
-
-async function waitForState(warp: string, wanted: WarpState, timeoutMs: number): Promise<WarpStatus> {
-  const deadline = Date.now() + timeoutMs
-  let status = await readStatus(warp)
-  while (status.state !== wanted && Date.now() < deadline) {
-    await sleep(750)
-    status = await readStatus(warp)
+async function pickDistinctPorts(count: number): Promise<number[]> {
+  const ports = new Set<number>()
+  const deadline = Date.now() + 10_000
+  while (ports.size < count && Date.now() < deadline) {
+    const port = await pickFreePort()
+    if (port > 0) ports.add(port)
   }
-  return status
+  if (ports.size < count) throw new Error("could not allocate distinct loopback ports")
+  return [...ports]
 }
 
-// Probe the address the outside world sees. 1.1.1.1's trace endpoint is the
-// most reliable through WARP, with the other two as fallbacks for networks
-// that block the anycast address.
-async function probeEgressIp(timeoutMs: number): Promise<string | null> {
-  const urls = [
-    "https://1.1.1.1/cdn-cgi/trace",
-    "https://www.cloudflare.com/cdn-cgi/trace",
-    "https://api.ipify.org",
-  ]
-  for (const url of urls) {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+export function randomCredential(): string {
+  return randomBytes(18).toString("base64url")
+}
+
+export function renderWireproxyConfig(options: {
+  profilePath: string
+  httpPort: number
+  socksPort: number
+  httpUsername: string
+  httpPassword: string
+  socksUsername: string
+  socksPassword: string
+}): string {
+  return [
+    `WGConfig = ${options.profilePath}`,
+    "[http]",
+    `BindAddress = 127.0.0.1:${options.httpPort}`,
+    `Username = ${options.httpUsername}`,
+    `Password = ${options.httpPassword}`,
+    "[Socks5]",
+    `BindAddress = 127.0.0.1:${options.socksPort}`,
+    `Username = ${options.socksUsername}`,
+    `Password = ${options.socksPassword}`,
+    "",
+  ].join("\n")
+}
+
+/** wireproxy flags for validating a generated config without starting a tunnel. */
+export function wireproxyTestArgs(configPath: string): string[] {
+  return ["-c", configPath, "-n"]
+}
+
+/** wireproxy flags for running the supervised userspace tunnel. */
+export function wireproxyRunArgs(configPath: string, healthPort: number): string[] {
+  return ["-c", configPath, "-i", `127.0.0.1:${healthPort}`]
+}
+
+export function parseTrace(text: string): { ip?: string; warp?: string } {
+  let ip: string | undefined
+  let warp: string | undefined
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("ip=")) ip = line.slice(3).trim()
+    if (line.startsWith("warp=")) warp = line.slice(5).trim()
+  }
+  return { ip: ip || undefined, warp: warp || undefined }
+}
+
+export async function probeWarpReadyz(port: number, timeoutMs = 1_000, fetchImpl: typeof fetch = rawFetch()): Promise<boolean> {
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${port}/readyz`, {
+      proxy: false,
+      signal: AbortSignal.timeout(timeoutMs),
+    } as RequestInit)
+    return response.status === 200
+  } catch {
+    return false
+  }
+}
+
+export function warpHandshakeSeen(log: string): boolean {
+  return log.includes(HANDSHAKE_RESPONSE_MARKER)
+}
+
+/** wireproxy logged a missed handshake and never received a response. */
+export function warpHandshakeUnanswered(log: string): boolean {
+  return log.includes(HANDSHAKE_FAILED_MARKER) && !warpHandshakeSeen(log)
+}
+
+/**
+ * wireproxy logs "Handshake did not complete after 5 seconds" on the first
+ * miss and then retries. Only treat that as unanswered once the grace window
+ * has passed, otherwise the retry can never succeed.
+ */
+export function warpHandshakeTimedOut(log: string, elapsedMs: number): boolean {
+  return elapsedMs > HANDSHAKE_UNANSWERED_AFTER_MS && warpHandshakeUnanswered(log)
+}
+
+/** wireproxy's own words when its HTTP/SOCKS port is held. */
+export function portTaken(log: string): boolean {
+  return PORT_TAKEN_MARKERS.some((marker) => log.includes(marker))
+}
+
+export type WarpTraceProbe =
+  | { ok: true; ip: string; warpOn: true }
+  | { ok: false; error: string; warp?: string; ip?: string }
+
+function traceErrorMessage(error: unknown): string {
+  const message = (error instanceof Error ? error.message : String(error)).trim().replace(/\.+$/, "")
+  return message.length > 0 ? message : "unknown error"
+}
+
+function isTraceTimeout(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  const name = (error as { name?: unknown }).name
+  const message = (error as { message?: unknown }).message
+  return (
+    name === "TimeoutError" ||
+    name === "AbortError" ||
+    (typeof message === "string" && /timed? ?out|timeout/i.test(message))
+  )
+}
+
+export async function probeWarpTrace(
+  proxyHttpUrl: string,
+  timeoutMs = TRACE_TIMEOUT_MS,
+  fetchImpl: typeof fetch = rawFetch(),
+): Promise<WarpTraceProbe> {
+  try {
+    const response = await fetchImpl("https://www.cloudflare.com/cdn-cgi/trace", {
+      proxy: proxyHttpUrl,
+      redirect: "follow",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "cache-control": "no-cache" },
+    } as RequestInit)
+    if (!response.ok) return { ok: false, error: `trace returned HTTP ${response.status}` }
+    const parsed = parseTrace(await response.text())
+    if (parsed.warp !== "on") {
+      return {
+        ok: false,
+        error: `Tunnel is up but Cloudflare reports warp=${parsed.warp ?? "unknown"}`,
+        warp: parsed.warp,
+        ip: parsed.ip,
+      }
+    }
+    if (!parsed.ip) return { ok: false, error: "Tunnel trace did not report an exit IP", warp: parsed.warp }
+    return { ok: true, ip: parsed.ip, warpOn: true }
+  } catch (error) {
+    if (isTraceTimeout(error)) return { ok: false, error: "trace probe timed out" }
+    return { ok: false, error: `trace probe failed: ${traceErrorMessage(error)}` }
+  }
+}
+
+/**
+ * Retry the trace probe until it reports warp=on + an exit IP or the overall
+ * timeout elapses. A route change can drop the first CONNECT while the tunnel
+ * itself is still coming up, so readiness waits for a real successful trace.
+ */
+export async function waitForWarpTrace(
+  proxyHttpUrl: string,
+  timeoutMs = TRACE_VERIFY_TIMEOUT_MS,
+  fetchImpl: typeof fetch = rawFetch(),
+  options: { retryDelayMs?: number; attemptTimeoutMs?: number } = {},
+): Promise<WarpTraceProbe> {
+  const deadline = Date.now() + Math.max(0, timeoutMs)
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 250)
+  const attemptTimeoutMs = Math.max(100, options.attemptTimeoutMs ?? 4_000)
+  let last: WarpTraceProbe = { ok: false, error: "trace probe timed out" }
+  let first = true
+  while (first || Date.now() < deadline) {
+    first = false
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    last = await probeWarpTrace(proxyHttpUrl, Math.min(attemptTimeoutMs, remaining), fetchImpl)
+    if (last.ok) return last
+    if (Date.now() + retryDelayMs >= deadline) break
+    await sleep(retryDelayMs)
+  }
+  return last
+}
+
+async function resolveDeps(
+  options: WarpSetupOptions,
+): Promise<{ ok: true; wireproxy: string; wgcf: string } | { ok: false; step: string; error: string }> {
+  let wireproxy = findWireproxy()
+  let wgcf = findWgcf()
+  if (options.skipDependencies) {
+    if (!wireproxy || !wgcf) {
+      return {
+        ok: false,
+        step: "dependency",
+        error: `Missing WARP dependency: wireproxy=${wireproxy ?? "missing"} wgcf=${wgcf ?? "missing"}`,
+      }
+    }
+    return { ok: true, wireproxy, wgcf }
+  }
+  if (!wireproxy) {
+    const asset = resolveAsset("wireproxy")
+    if (!asset) return { ok: false, step: "dependency", error: missingAssetMessage("wireproxy") }
+    options.onInstalling?.({ id: wireproxyAssetId(), name: "wireproxy", version: WIREPROXY_VERSION })
     try {
-      const response = await fetch(url, {
-        signal: controller.signal,
-        headers: { "cache-control": "no-cache" },
-      })
-      if (!response.ok) continue
-      const text = (await response.text()).trim()
-      if (url.endsWith("api.ipify.org")) {
-        if (/^[0-9a-fA-F:.]+$/.test(text)) return text
+      const result = await installDependency("wireproxy")
+      if (!result.ok) return { ok: false, step: "install-wireproxy", error: result.error }
+      wireproxy = result.path
+    } finally {
+      options.onInstalling?.(undefined)
+    }
+  }
+  if (!wgcf) {
+    options.onInstalling?.({ id: wgcfAssetId(), name: "wgcf", version: WGCF_VERSION })
+    try {
+      const result = await installDependency("wgcf")
+      if (!result.ok) return { ok: false, step: "install-wgcf", error: result.error }
+      wgcf = result.path
+    } finally {
+      options.onInstalling?.(undefined)
+    }
+  }
+  return { ok: true, wireproxy: wireproxy!, wgcf: wgcf! }
+}
+
+function wireproxyAssetId(): string {
+  return "wireproxy"
+}
+function wgcfAssetId(): string {
+  return "wgcf"
+}
+
+const ACCOUNT_FILE = "wgcf-account.toml"
+const PROFILE_FILE = "wgcf-profile.conf"
+const CACHED_PROFILE_FILE = "wgcf-profile.last-good.conf"
+const ACTIVE_PROFILE_FILE = "wgcf-profile.active.conf"
+const CONFIG_FILE = "wireproxy.conf"
+const PID_FILE = "wireproxy.pid"
+const LOG_FILE = "wireproxy.log"
+
+type Failure = {
+  readonly ok: false
+  readonly step: string
+  readonly error: string
+  readonly retryAfterMs?: number
+  readonly logTail?: string[]
+  readonly retryable?: boolean
+}
+
+type ProfileCandidate = {
+  readonly profileText: string
+  readonly label: string
+  readonly accountPath?: string
+}
+
+type TunnelDeps = { readonly wireproxy: string; readonly wgcf: string }
+
+type FreshIdentity = {
+  readonly ok: true
+  readonly accountPath: string
+  readonly profilePath: string
+  readonly profileText: string
+}
+
+function tempIdentityPaths(dir: string, tag: string): { accountPath: string; profilePath: string } {
+  return {
+    accountPath: join(dir, `wgcf-account.${tag}.toml`),
+    profilePath: join(dir, `wgcf-profile.${tag}.conf`),
+  }
+}
+
+function cleanupTempIdentity(dir: string, tag: string): void {
+  const paths = tempIdentityPaths(dir, tag)
+  rmSync(paths.accountPath, { force: true })
+  rmSync(paths.profilePath, { force: true })
+}
+
+function readProfileText(file: string): string | undefined {
+  try {
+    const text = readFileSync(file, "utf8")
+    return text.trim().length > 0 ? text : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function profileEndpointFromText(text: string): string | undefined {
+  const match = /^\s*Endpoint\s*=\s*(.+)$/mi.exec(text)
+  const endpoint = match?.[1]?.trim()
+  return endpoint && validWarpEndpoint(endpoint) ? endpoint : undefined
+}
+
+async function generateProfile(
+  wgcfBin: string,
+  accountPath: string,
+  outProfilePath: string,
+  log: (line: string) => void,
+  endpoint?: string,
+): Promise<{ ok: true; profileText: string } | Failure> {
+  rmSync(outProfilePath, { force: true })
+  log("[warp] wgcf generate")
+  const generated = await run(
+    wgcfBin,
+    ["generate", "--config", accountPath, "--profile", outProfilePath, "--keepalive", String(WARP_KEEPALIVE_SECS)],
+    45_000,
+  )
+  if (generated.code !== 0 || !existsSync(outProfilePath)) {
+    const detail = clean(generated.stderr || generated.stdout || generated.error || "generate failed")
+    log(`[warp] generate failed code=${generated.code} ${detail.slice(0, 300)}`)
+    return { ok: false, step: "generate", error: `wgcf generate failed (${generated.code}): ${detail}` }
+  }
+  const profileText = tuneWarpProfile(readFileSync(outProfilePath, "utf8"), endpoint)
+  writeFileSync(outProfilePath, profileText, { encoding: "utf8", mode: 0o600 })
+  return { ok: true, profileText }
+}
+
+/**
+ * Register a fresh wgcf identity into temp files without touching the live
+ * account/profile. The caller promotes the files only after a tunnel verifies,
+ * so a failed registration leaves the previous working tunnel untouched.
+ */
+async function registerFreshIdentity(
+  wgcfBin: string,
+  dir: string,
+  tag: string,
+  log: (line: string) => void,
+  endpoint?: string,
+): Promise<FreshIdentity | Failure> {
+  const paths = tempIdentityPaths(dir, tag)
+  rmSync(paths.accountPath, { force: true })
+  rmSync(paths.profilePath, { force: true })
+  const backoff = registrationBackoffRemaining(dir)
+  if (backoff > 0) {
+    const minutes = Math.max(1, Math.ceil(backoff / 60_000))
+    return {
+      ok: false,
+      step: "register",
+      retryAfterMs: backoff,
+      error: `wgcf register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min, or use Tor or Direct.`,
+    }
+  }
+  log("[warp] wgcf register")
+  const registered = await run(wgcfBin, ["register", "--accept-tos", "--config", paths.accountPath], 45_000)
+  if (registered.code !== 0) {
+    const detail = clean(registered.stderr || registered.stdout || registered.error || "register failed")
+    const rateLimited = isRegistrationRateLimit(detail)
+    if (rateLimited) noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+    log(`[warp] register failed code=${registered.code} ${detail.slice(0, 300)}`)
+    return {
+      ok: false,
+      step: "register",
+      ...(rateLimited ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+      error: `wgcf register failed (${registered.code}): ${detail}. ${
+        rateLimited
+          ? "Cloudflare is rate-limiting registrations; try again later, or use Tor or Direct."
+          : "Cloudflare may be rate-limiting registrations; try Tor or Direct."
+      }`,
+    }
+  }
+  clearRegistrationBackoff(dir)
+  const generated = await generateProfile(wgcfBin, paths.accountPath, paths.profilePath, log, endpoint)
+  if (!generated.ok) return generated
+  return {
+    ok: true,
+    accountPath: paths.accountPath,
+    profilePath: paths.profilePath,
+    profileText: generated.profileText,
+  }
+}
+
+/** Persist a verified profile (and its account, when freshly registered). */
+function promoteProfile(dir: string, profileText: string, accountPath?: string): void {
+  const profile = join(dir, PROFILE_FILE)
+  const cached = join(dir, CACHED_PROFILE_FILE)
+  const account = join(dir, ACCOUNT_FILE)
+  try {
+    writeFileSync(profile, profileText, { encoding: "utf8", mode: 0o600 })
+    writeFileSync(cached, profileText, { encoding: "utf8", mode: 0o600 })
+  } catch {
+    /* the tunnel is already up from the active profile file; caching is best effort */
+  }
+  if (accountPath && accountPath !== account) {
+    try {
+      const accountText = readFileSync(accountPath, "utf8")
+      writeFileSync(account, accountText, { encoding: "utf8", mode: 0o600 })
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+function warpEndpointCandidates(options: WarpSetupOptions, preferred: ReadonlyArray<string | undefined>): string[] {
+  const seen = new Set<string>()
+  const candidates: string[] = []
+  const push = (value: string | undefined) => {
+    const endpoint = value?.trim()
+    if (!endpoint || !validWarpEndpoint(endpoint) || seen.has(endpoint)) return
+    seen.add(endpoint)
+    candidates.push(endpoint)
+  }
+  const pushSaved = (value: string | undefined) => {
+    const endpoint = value?.trim()
+    if (!endpoint || endpoint === DEFAULT_WARP_ENDPOINT) return
+    push(endpoint)
+  }
+  push(options.endpoint)
+  for (const endpoint of preferred) pushSaved(endpoint)
+  push(chooseWarpEndpoint())
+  for (const endpoint of warpEndpointPool()) push(endpoint)
+  return candidates
+}
+
+function attemptLimit(options: WarpSetupOptions, desired: number): number {
+  return Math.max(1, Math.min(desired, options.maxEndpointAttempts ?? desired))
+}
+
+/** Reset the per-attempt wireproxy log and return the byte offset for new lines. */
+function resetAttemptLog(path: string): number {
+  try {
+    writeFileSync(path, "", { encoding: "utf8", mode: 0o600 })
+    return 0
+  } catch {
+    try {
+      return statSync(path).size
+    } catch {
+      return 0
+    }
+  }
+}
+
+function readLogSince(path: string, offset: number): string {
+  try {
+    const raw = readFileSync(path)
+    return raw.subarray(Math.min(offset, raw.length)).toString("utf8")
+  } catch {
+    return ""
+  }
+}
+
+type HandshakeWait =
+  | { readonly kind: "seen"; readonly startedAt: number }
+  | { readonly kind: "exited" | "unanswered" | "timeout"; readonly tail: string[] }
+
+async function waitForWarpHandshake(
+  pidFile: string,
+  logPath: string,
+  logOffset: number,
+  overallTimeoutMs: number,
+): Promise<HandshakeWait> {
+  const startedAt = Date.now()
+  const overallDeadline = startedAt + overallTimeoutMs
+  const handshakeDeadline = startedAt + Math.min(HANDSHAKE_WAIT_MS, overallTimeoutMs)
+  while (Date.now() < overallDeadline) {
+    const pidRecord = readPidRecord(pidFile)
+    if (pidRecord && pidRecord.childPid > 0 && !isAlive(pidRecord.childPid)) {
+      return { kind: "exited", tail: tailLogLines(logPath, 5) }
+    }
+    const logText = readLogSince(logPath, logOffset)
+    if (warpHandshakeSeen(logText)) return { kind: "seen", startedAt }
+    const elapsed = Date.now() - startedAt
+    if (warpHandshakeTimedOut(logText, elapsed)) return { kind: "unanswered", tail: tailLogLines(logPath, 5) }
+    if (elapsed > IO_TIMEOUT_AFTER_MS && logText.includes(IO_TIMEOUT_MARKER)) {
+      return { kind: "unanswered", tail: tailLogLines(logPath, 5) }
+    }
+    if (Date.now() >= handshakeDeadline) return { kind: "timeout", tail: tailLogLines(logPath, 5) }
+    await sleep(100)
+  }
+  return { kind: "timeout", tail: tailLogLines(logPath, 5) }
+}
+
+async function tryProfileEndpoints(
+  deps: TunnelDeps,
+  options: WarpSetupOptions,
+  dir: string,
+  candidates: readonly string[],
+  profile: ProfileCandidate,
+  limit: number,
+  log: (line: string) => void,
+): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
+  const { wireproxy } = deps
+  const pidFile = join(dir, PID_FILE)
+  const logPath = join(dir, LOG_FILE)
+  const configPath = join(dir, CONFIG_FILE)
+  const attemptProfilePath = join(dir, ACTIVE_PROFILE_FILE)
+  const endpoints = candidates.slice(0, attemptLimit(options, limit))
+  const fetchImpl = options.probeFetch ?? rawFetch()
+  const overallTimeoutMs = Math.max(250, options.readyTimeoutMs ?? TUNNEL_DEADLINE_MS)
+  const traceTimeoutMs = options.traceTimeoutMs ?? TRACE_VERIFY_TIMEOUT_MS
+  let lastFailure: Failure = { ok: false, step: "setup", error: "WARP setup failed", retryable: true }
+
+  for (let attempt = 0; attempt < endpoints.length; attempt++) {
+    const endpoint = endpoints[attempt]!
+    log(`[warp] endpoint=${endpoint} attempt=${attempt + 1}/${endpoints.length} profile=${profile.label}`)
+    await stopSupervisedPid(pidFile)
+    const tunedProfile = tuneWarpProfile(profile.profileText, endpoint)
+    try {
+      writeFileSync(attemptProfilePath, tunedProfile, { encoding: "utf8", mode: 0o600 })
+    } catch (error) {
+      const message = `could not prepare WARP profile: ${error instanceof Error ? error.message : String(error)}`
+      log(`[warp] profile: ${message}`)
+      return { ok: false, step: "profile", error: message }
+    }
+
+    try {
+      const [httpPort, socksPort, healthPort] = await pickDistinctPorts(3)
+      const httpUsername = randomCredential()
+      const httpPassword = randomCredential()
+      const socksUsername = randomCredential()
+      const socksPassword = randomCredential()
+      writeFileSync(
+        configPath,
+        renderWireproxyConfig({
+          profilePath: attemptProfilePath,
+          httpPort: httpPort!,
+          socksPort: socksPort!,
+          httpUsername,
+          httpPassword,
+          socksUsername,
+          socksPassword,
+        }),
+        { encoding: "utf8", mode: 0o600 },
+      )
+
+      const tested = await run(wireproxy, wireproxyTestArgs(configPath), 15_000)
+      if (tested.code !== 0) {
+        const detail = clean(tested.stderr || tested.stdout || tested.error || "config test failed")
+        log(`[warp] config test failed: ${detail.slice(0, 300)}`)
+        return { ok: false, step: "config-test", error: `wireproxy config test failed (${tested.code}): ${detail}` }
+      }
+
+      const spec: SupervisorSpec = {
+        kind: "warp",
+        binary: wireproxy,
+        args: wireproxyRunArgs(configPath, healthPort!),
+        configPath,
+        parentPid: process.pid,
+        pidFile,
+        logPath,
+      }
+
+      let handshakeStarted = 0
+      let handshakeSeen = false
+      let activeLogOffset = 0
+      for (let spawnAttempt = 0; spawnAttempt < 2; spawnAttempt++) {
+        rmSync(pidFile, { force: true })
+        const logOffset = resetAttemptLog(logPath)
+        try {
+          spawnSupervisor(spec)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          log(`[warp] start threw: ${message}`)
+          return { ok: false, step: "start", error: message }
+        }
+        const wait = await waitForWarpHandshake(pidFile, logPath, logOffset, overallTimeoutMs)
+        if (wait.kind === "seen") {
+          handshakeStarted = wait.startedAt
+          handshakeSeen = true
+          activeLogOffset = logOffset
+          break
+        }
+        const tail = wait.tail
+        const portHeld = portTaken(tail.join("\n"))
+        await stopSupervisedPid(pidFile)
+        if (wait.kind === "exited" && portHeld && spawnAttempt === 0) {
+          log("[warp] local listener port was taken, retrying once")
+          await sleep(PORT_TAKEN_RETRY_DELAY_MS)
+          continue
+        }
+        lastFailure = {
+          ok: false,
+          step: "handshake",
+          retryable: !(wait.kind === "exited" && portHeld),
+          error:
+            wait.kind === "exited"
+              ? portHeld
+                ? `WARP local listener port is in use by another program${tail.length ? `: ${tail[tail.length - 1]}` : ""}`
+                : `wireproxy exited before completing the WARP handshake${tail.length ? `: ${tail[tail.length - 1]}` : ""}`
+              : `WARP handshake did not complete on ${endpoint}${tail.length ? `: ${tail[tail.length - 1]}` : ""}`,
+          ...(tail.length > 0 ? { logTail: tail } : {}),
+        }
+        log(`[warp] ${lastFailure.error}`)
+        break
+      }
+      if (!handshakeSeen) {
+        if (lastFailure.retryable === false) return lastFailure
         continue
       }
-      const match = /(?:^|\n)ip=([^\r\n]+)/.exec(text)
-      if (match) return match[1].trim()
-    } catch {
-      /* try the next probe */
+
+      const overallDeadline = handshakeStarted + overallTimeoutMs
+      let ready = false
+      while (Date.now() < overallDeadline) {
+        const remaining = overallDeadline - Date.now()
+        if (await probeWarpReadyz(healthPort!, Math.max(100, Math.min(800, remaining)), fetchImpl)) {
+          ready = true
+          break
+        }
+        const elapsed = Date.now() - handshakeStarted
+        const logText = readLogSince(logPath, activeLogOffset)
+        if (elapsed > IO_TIMEOUT_AFTER_MS && logText.includes(IO_TIMEOUT_MARKER)) break
+        await sleep(150)
+      }
+      if (!ready) {
+        const tail = tailLogLines(logPath, 5)
+        await stopSupervisedPid(pidFile)
+        lastFailure = {
+          ok: false,
+          step: "ready",
+          error: `WARP tunnel did not become ready on ${endpoint}${tail.length ? `: ${tail[tail.length - 1]}` : ""}`,
+          retryable: true,
+          ...(tail.length > 0 ? { logTail: tail } : {}),
+        }
+        log(`[warp] ${lastFailure.error}`)
+        continue
+      }
+
+      const httpUrl = `http://${encodeURIComponent(httpUsername)}:${encodeURIComponent(httpPassword)}@127.0.0.1:${httpPort}`
+      const socksUrl = `socks5://${encodeURIComponent(socksUsername)}:${encodeURIComponent(socksPassword)}@127.0.0.1:${socksPort}`
+      const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl)
+      if (!trace.ok) {
+        const tail = tailLogLines(logPath, 5)
+        await stopSupervisedPid(pidFile)
+        lastFailure = {
+          ok: false,
+          step: "trace",
+          error: trace.error,
+          retryable: true,
+          ...(tail.length > 0 ? { logTail: tail } : {}),
+        }
+        log(`[warp] trace failed endpoint=${endpoint}: ${trace.error}`)
+        continue
+      }
+
+      promoteProfile(dir, tunedProfile, profile.accountPath)
+      log(`[warp] ready ip=${trace.ip} endpoint=${endpoint}`)
+      return {
+        ok: true,
+        tunnel: {
+          dir,
+          configPath,
+          pidFile,
+          logPath,
+          httpPort: httpPort!,
+          socksPort: socksPort!,
+          healthPort: healthPort!,
+          username: `${httpUsername}:${httpPassword}`,
+          password: httpPassword,
+          httpUrl,
+          socksUrl,
+          exitIp: trace.ip,
+        },
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`[warp] attempt threw: ${message}`)
+      await stopSupervisedPid(pidFile)
+      lastFailure = { ok: false, step: "setup", error: message, retryable: true }
+      continue
+    }
+  }
+  await stopSupervisedPid(pidFile)
+  return lastFailure
+}
+
+export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSetupResult> {
+  const log = (line: string) => logTo(options.log, line)
+  const dir = warpStateDir(options.owner)
+  mkdirSync(dir, { recursive: true })
+  const pidFile = join(dir, PID_FILE)
+  cleanupStalePid(pidFile, dir)
+  await stopSupervisedPid(pidFile)
+  removePidFile(pidFile)
+
+  const deps = await resolveDeps(options)
+  if (!deps.ok) return deps
+  const { wgcf } = deps
+
+  const profilePath = join(dir, PROFILE_FILE)
+  const accountPath = join(dir, ACCOUNT_FILE)
+  const cachedProfilePath = join(dir, CACHED_PROFILE_FILE)
+  const savedProfile = readProfileText(profilePath)
+  const cachedProfile = readProfileText(cachedProfilePath)
+  const preferredEndpoint =
+    (savedProfile ? profileEndpointFromText(savedProfile) : undefined) ??
+    (cachedProfile ? profileEndpointFromText(cachedProfile) : undefined)
+  const candidates = warpEndpointCandidates(options, [preferredEndpoint])
+
+  let existing: ProfileCandidate | undefined
+  if (options.freshIdentity !== true) {
+    if (savedProfile && existsSync(accountPath)) {
+      existing = { profileText: savedProfile, label: "saved", accountPath }
+    } else if (cachedProfile) {
+      existing = { profileText: cachedProfile, label: "cached" }
+    } else if (existsSync(accountPath)) {
+      const tag = "regen"
+      const paths = tempIdentityPaths(dir, tag)
+      const generated = await generateProfile(wgcf, accountPath, paths.profilePath, log, preferredEndpoint)
+      cleanupTempIdentity(dir, tag)
+      if (generated.ok) existing = { profileText: generated.profileText, label: "regenerated", accountPath }
+    }
+  }
+
+  let firstFailure: Failure | undefined
+  if (existing) {
+    const result = await tryProfileEndpoints(deps, options, dir, candidates, existing, MAX_ENDPOINT_ATTEMPTS, log)
+    if (result.ok) return { ok: true, tunnel: result.tunnel }
+    firstFailure = result
+  }
+
+  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint)
+  if (fresh.ok) {
+    try {
+      const result = await tryProfileEndpoints(
+        deps,
+        options,
+        dir,
+        candidates,
+        { profileText: fresh.profileText, label: "fresh", accountPath: fresh.accountPath },
+        candidates.length,
+        log,
+      )
+      if (result.ok) return { ok: true, tunnel: result.tunnel }
+      if (!firstFailure) firstFailure = result
     } finally {
-      clearTimeout(timer)
+      cleanupTempIdentity(dir, "fresh")
+    }
+  } else if (!existing) {
+    await stopSupervisedPid(pidFile)
+    return {
+      ok: false,
+      step: fresh.step,
+      error: fresh.error,
+      ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
     }
   }
-  return null
-}
 
-async function registrationMissing(warp: string): Promise<boolean> {
-  const result = await runWarp(warp, ["registration", "show"], STATUS_TIMEOUT_MS)
-  return result.code !== 0 && /missing registration/i.test(`${result.stdout}\n${result.stderr}`)
-}
-
-async function ensureConnected(
-  warp: string,
-  log: (line: string) => void,
-  steps: string[],
-  timeoutMs: number,
-): Promise<WarpStatus> {
-  const current = await readStatus(warp)
-  steps.push(`status before connect=${current.state}`)
-  if (current.state === "connected") return current
-
-  if (await registrationMissing(warp)) {
-    const created = await runWarp(warp, ["registration", "new"], 35_000)
-    steps.push(`registration new (bootstrap) code=${created.code} out=${oneLine(created.stdout || created.stderr)}`)
-    log(`[warp] bootstrap registration code=${created.code}`)
+  if (existing && candidates.length > attemptLimit(options, MAX_ENDPOINT_ATTEMPTS)) {
+    const result = await tryProfileEndpoints(deps, options, dir, candidates, existing, candidates.length, log)
+    if (result.ok) return { ok: true, tunnel: result.tunnel }
+    if (!firstFailure) firstFailure = result
   }
 
-  const connected = await runWarp(warp, ["connect"], 20_000)
-  steps.push(`connect code=${connected.code} out=${oneLine(connected.stdout || connected.stderr)}`)
-  log(`[warp] connect code=${connected.code}`)
-
-  const status = await waitForState(warp, "connected", timeoutMs)
-  steps.push(`status after connect=${status.state}`)
-  log(`[warp] status after connect=${status.state}`)
-  return status
+  await stopSupervisedPid(pidFile)
+  const failure = firstFailure ?? { ok: false, step: "setup", error: "WARP setup failed" }
+  return {
+    ok: false,
+    step: failure.step,
+    error: failure.error,
+    ...(failure.retryAfterMs !== undefined ? { retryAfterMs: failure.retryAfterMs } : {}),
+    ...(failure.logTail && failure.logTail.length > 0 ? { logTail: failure.logTail } : {}),
+  }
 }
 
-export type WarpEnsureOutcome =
-  | { status: "connected"; wasConnected: boolean; raw: string }
-  | { status: "failed"; reason: string; raw: string }
-  | { status: "skipped"; reason: string }
-
-// Idempotent "make sure WARP is actually carrying traffic" used at sidecar
-// startup and before a rotation. It never deletes the registration.
-export async function ensureWarpConnected(log = defaultLog): Promise<WarpEnsureOutcome> {
-  const warp = findWarp()
-  if (!warp) {
-    log("[warp] ensure skipped: warp-cli not installed")
-    return { status: "skipped", reason: "warp-cli not installed" }
-  }
-  const steps: string[] = []
+function isAlive(pid: number): boolean {
   try {
-    const before = await readStatus(warp)
-    const status = await ensureConnected(warp, log, steps, CONNECT_TIMEOUT_MS)
-    if (status.state === "connected") {
-      log(`[warp] ensure connected was=${before.state}`)
-      return { status: "connected", wasConnected: before.state === "connected", raw: status.raw }
-    }
-    log(`[warp] ensure failed was=${before.state} now=${status.state}`)
-    return { status: "failed", reason: `WARP status is ${status.state}`, raw: status.raw }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    log(`[warp] ensure threw: ${message}`)
-    return { status: "failed", reason: message, raw: steps.join(" | ") }
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
   }
 }
 
-// Rotate the WARP identity and leave the tunnel connected. Returns a structured
-// outcome instead of throwing so callers can report it without failing the
-// surrounding request or reset.
-export async function rotateWarpEgress(options: WarpRotationOptions = {}): Promise<WarpCycleOutcome> {
-  const warp = findWarp()
-  const log = options.log ?? defaultLog
-  if (!warp) {
-    log("[warp] rotation skipped: warp-cli not installed")
-    return { status: "skipped", reason: "warp-cli not installed" }
-  }
+export async function stopWarp(owner = "default"): Promise<void> {
+  const dir = warpStateDir(owner)
+  const pidFile = join(dir, PID_FILE)
+  await stopSupervisedPid(pidFile)
+  removePidFile(pidFile)
+  writeDiag(`[warp] stopped owner=${owner}`)
+}
 
+export type WarpRotationOptions = WarpSetupOptions & {
+  /** Current exit IP before rotation, when the current tunnel is verified. */
+  readonly ipBefore?: string | null
+}
+
+export type WarpRotationStatus = "rotated" | "same_ip" | "unverified"
+
+/** Classify a completed WARP setup by comparing the verified exit IPs. */
+export function warpRotationStatus(
+  ipBefore: string | null | undefined,
+  ipAfter: string | null | undefined,
+): WarpRotationStatus {
+  if (!ipAfter || !ipBefore) return "unverified"
+  return ipBefore === ipAfter ? "same_ip" : "rotated"
+}
+
+function rotationResult(ipBefore: string | null, tunnel: WarpTunnel, steps: string[]): WarpRotationOutcome {
+  const ipAfter = tunnel.exitIp
+  steps.push(`ip_after=${ipAfter}`)
+  const status = warpRotationStatus(ipBefore, ipAfter)
+  if (status === "unverified") return { status, ip_before: ipBefore, ip_after: ipAfter || null, steps, tunnel }
+  if (status === "same_ip") {
+    return { status, ip: ipAfter, ip_before: ipBefore!, ip_after: ipAfter, steps, tunnel }
+  }
+  return { status, ip_before: ipBefore!, ip_after: ipAfter, steps, tunnel }
+}
+
+export async function rotateWarp(options: WarpRotationOptions = {}): Promise<WarpRotationOutcome> {
+  const log = (line: string) => logTo(options.log, line)
   const steps: string[] = []
   const step = (line: string) => {
     steps.push(line)
     log(`[warp] ${line}`)
   }
-  const connectTimeout = options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
-  const probeTimeout = options.probeTimeoutMs ?? PROBE_TIMEOUT_MS
+  const dir = warpStateDir(options.owner)
+  const pidFile = join(dir, PID_FILE)
+  const profilePath = join(dir, PROFILE_FILE)
+  const accountPath = join(dir, ACCOUNT_FILE)
+  const cachedProfilePath = join(dir, CACHED_PROFILE_FILE)
+  const hadLiveTunnel = (() => {
+    const record = readPidRecord(pidFile)
+    return record !== undefined && record.childPid > 0 && isAlive(record.childPid)
+  })()
 
-  let ipBefore: string | null = null
-  let lastStep = "prepare"
-
-  try {
-    // Measure only after WARP is up. If it was disconnected, the "before"
-    // address would be the raw ISP address and a successful WARP connect would
-    // look like a rotation even though no identity changed.
-    const initial = await ensureConnected(warp, log, steps, connectTimeout)
-    step(`initial status=${initial.state}`)
-    if (initial.state !== "connected") {
-      return {
-        status: "failed",
-        step: "connect",
-        error: `WARP did not reach Connected (status: ${initial.state})`,
-        steps,
-      }
-    }
-
-    ipBefore = await probeEgressIp(8_000)
-    step(`ip_before=${ipBefore ?? "unknown"}`)
-
-    // Disconnect fully. `warp-cli` accepts commands while the tunnel is still
-    // tearing down, and deleting a registration before the daemon notices is
-    // exactly how the old code produced "Old registration is still around".
-    lastStep = "disconnect"
-    await runWarp(warp, ["disconnect"], 15_000)
-    const down = await waitForState(warp, "disconnected", 15_000)
-    step(`disconnected status=${down.state}`)
-
-    lastStep = "registration"
-    const show = await runWarp(warp, ["registration", "show"], STATUS_TIMEOUT_MS)
-    const freeAccount = /Account type:\s*Free/i.test(`${show.stdout}\n${show.stderr}`)
-    let registrationRotated = false
-
-    if (!freeAccount) {
-      // Deleting a Zero Trust registration would remove the user's
-      // organization binding. Rotate tunnel keys instead and leave the
-      // registration untouched.
-      step("registration keep: account is not a free consumer registration")
-    } else {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const deleted = await runWarp(warp, ["registration", "delete"], 20_000)
-        step(
-          `registration delete attempt=${attempt} code=${deleted.code} out=${oneLine(deleted.stdout || deleted.stderr)}`,
+  let ipBefore = options.ipBefore ?? null
+  if (ipBefore === null && existsSync(pidFile)) {
+    const record = readPidRecord(pidFile)
+    const configPath = join(dir, CONFIG_FILE)
+    if (record && existsSync(configPath)) {
+      const parsed = parseConfig(configPath)
+      if (parsed) {
+        const trace = await waitForWarpTrace(
+          `http://${parsed.httpUser}:${parsed.httpPass}@127.0.0.1:${parsed.httpPort}`,
+          options.traceTimeoutMs ?? TRACE_VERIFY_TIMEOUT_MS,
+          options.probeFetch ?? rawFetch(),
         )
-        if (await registrationMissing(warp)) {
-          registrationRotated = true
-          break
+        if (trace.ok) ipBefore = trace.ip
+      }
+    }
+  }
+  step(`ip_before=${ipBefore ?? "unknown"}`)
+
+  const deps = await resolveDeps(options)
+  if (!deps.ok) {
+    step(`setup failed step=${deps.step} error=${deps.error}`)
+    return {
+      status: "failed",
+      step: deps.step,
+      error: deps.error,
+      ip_before: ipBefore,
+      steps,
+      ...(hadLiveTunnel ? { keptPrevious: true } : {}),
+    }
+  }
+  const { wgcf } = deps
+
+  const savedProfile = readProfileText(profilePath)
+  const cachedProfile = readProfileText(cachedProfilePath)
+  const previous: ProfileCandidate | undefined =
+    savedProfile && existsSync(accountPath)
+      ? { profileText: savedProfile, label: "previous", accountPath }
+      : cachedProfile
+        ? { profileText: cachedProfile, label: "cached" }
+        : savedProfile
+          ? { profileText: savedProfile, label: "previous" }
+          : undefined
+  const preferredEndpoint =
+    (previous ? profileEndpointFromText(previous.profileText) : undefined) ??
+    (savedProfile ? profileEndpointFromText(savedProfile) : undefined) ??
+    (cachedProfile ? profileEndpointFromText(cachedProfile) : undefined)
+  const candidates = warpEndpointCandidates(options, [preferredEndpoint])
+
+  // Register BEFORE stopping the live tunnel or replacing the saved profile:
+  // a 429 or outage keeps the working tunnel alive instead of dropping WARP.
+  step("register fresh wgcf identity")
+  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint)
+  if (!fresh.ok) {
+    step(`register failed step=${fresh.step} error=${fresh.error}`)
+    return {
+      status: "failed",
+      step: fresh.step,
+      error: fresh.error,
+      ip_before: ipBefore,
+      steps,
+      ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+      ...(hadLiveTunnel ? { keptPrevious: true } : {}),
+    }
+  }
+
+  let firstFailure: Failure | undefined
+  try {
+    step("stop current tunnel")
+    await stopSupervisedPid(pidFile)
+    removePidFile(pidFile)
+
+    const freshResult = await tryProfileEndpoints(
+      deps,
+      options,
+      dir,
+      candidates,
+      { profileText: fresh.profileText, label: "fresh", accountPath: fresh.accountPath },
+      MAX_ENDPOINT_ATTEMPTS,
+      log,
+    )
+    if (freshResult.ok) return rotationResult(ipBefore, freshResult.tunnel, steps)
+    firstFailure = freshResult
+    step(`fresh profile failed step=${freshResult.step} error=${freshResult.error}`)
+
+    step("register backup wgcf identity")
+    const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint)
+    if (backup.ok) {
+      try {
+        const backupResult = await tryProfileEndpoints(
+          deps,
+          options,
+          dir,
+          candidates,
+          { profileText: backup.profileText, label: "backup", accountPath: backup.accountPath },
+          candidates.length,
+          log,
+        )
+        if (backupResult.ok) return rotationResult(ipBefore, backupResult.tunnel, steps)
+        step(`backup profile failed step=${backupResult.step} error=${backupResult.error}`)
+      } finally {
+        cleanupTempIdentity(dir, "backup")
+      }
+    } else {
+      step(`backup register failed step=${backup.step} error=${backup.error}`)
+    }
+
+    if (previous) {
+      step("restore previous profile")
+      const restored = await tryProfileEndpoints(deps, options, dir, candidates, previous, 3, log)
+      if (restored.ok) {
+        step(`previous restored ip=${restored.tunnel.exitIp}`)
+        return {
+          status: "failed",
+          step: firstFailure.step,
+          error: `Could not get a new WARP address (${firstFailure.error}). The previous WARP connection is still on.`,
+          ip_before: ipBefore,
+          steps,
+          tunnel: restored.tunnel,
+          keptPrevious: true,
         }
-        await sleep(1_000)
       }
-
-      if (registrationRotated) {
-        const created = await runWarp(warp, ["registration", "new"], 35_000)
-        step(`registration new code=${created.code} out=${oneLine(created.stdout || created.stderr)}`)
-        if (created.code !== 0 && !/already/i.test(`${created.stdout}\n${created.stderr}`)) {
-          registrationRotated = false
-        }
-      }
+      step(`previous profile failed step=${restored.step} error=${restored.error}`)
     }
+  } finally {
+    cleanupTempIdentity(dir, "fresh")
+  }
 
-    if (!registrationRotated) {
-      lastStep = "rotate-keys"
-      const rotated = await runWarp(warp, ["tunnel", "rotate-keys"], 20_000)
-      step(`rotate-keys code=${rotated.code} out=${oneLine(rotated.stdout || rotated.stderr)}`)
-      if (rotated.code !== 0) {
-        // The delete may have succeeded while `registration new` failed. Do
-        // not return with WARP down: recreate a registration, then reconnect
-        // below. The egress probe still decides whether the identity moved.
-        step("rotate-keys failed; attempting registration recovery")
-        if (await registrationMissing(warp)) {
-          const recovered = await runWarp(warp, ["registration", "new"], 35_000)
-          step(`registration recovery code=${recovered.code} out=${oneLine(recovered.stdout || recovered.stderr)}`)
-        }
-      }
-    }
-
-    lastStep = "connect"
-    const connected = await runWarp(warp, ["connect"], 20_000)
-    step(`connect code=${connected.code} out=${oneLine(connected.stdout || connected.stderr)}`)
-    let up = await waitForState(warp, "connected", connectTimeout)
-
-    if (up.state !== "connected") {
-      // One bounded retry. A protocol handshake can lose the first attempt
-      // without leaving the daemon in a bad state.
-      await runWarp(warp, ["disconnect"], 10_000)
-      await runWarp(warp, ["connect"], 20_000)
-      up = await waitForState(warp, "connected", connectTimeout)
-      step(`retry status=${up.state}`)
-    }
-
-    if (up.state !== "connected") {
-      // Never return with WARP down. Leave the daemon trying even when the
-      // rotation is reported as failed.
-      await runWarp(warp, ["connect"], 10_000)
-      return {
-        status: "failed",
-        step: "connect",
-        error: `WARP status is ${up.state} after reconnect`,
-        ip_before: ipBefore,
-        steps,
-      }
-    }
-
-    // The tunnel reports Connected before the egress route always settles.
-    let ipAfter: string | null = null
-    const deadline = Date.now() + probeTimeout
-    while (Date.now() < deadline) {
-      ipAfter = await probeEgressIp(6_000)
-      if (ipAfter) break
-      await sleep(1_500)
-    }
-    step(`ip_after=${ipAfter ?? "unknown"}`)
-
-    if (!ipAfter) return { status: "unverified", ip_before: ipBefore, ip_after: null, steps }
-    if (!ipBefore) return { status: "unverified", ip_before: null, ip_after: ipAfter, steps }
-    if (ipBefore === ipAfter) {
-      return { status: "same_ip", ip: ipAfter, ip_before: ipBefore, ip_after: ipAfter, steps }
-    }
-    return { status: "rotated", ip_before: ipBefore, ip_after: ipAfter, steps }
-  } catch (error) {
-    // A thrown step (spawn failure, timeout, unexpected output) must not leave
-    // the machine unprotected. Try one last connect before reporting.
-    const message = error instanceof Error ? error.message : String(error)
-    step(`exception step=${lastStep} error=${message}`)
-    try {
-      await runWarp(warp, ["connect"], 10_000)
-    } catch {
-      /* best effort */
-    }
-    return { status: "failed", step: lastStep, error: message, ip_before: ipBefore, steps }
+  await stopSupervisedPid(pidFile)
+  return {
+    status: "failed",
+    step: firstFailure?.step ?? "setup",
+    error: firstFailure?.error ?? "WARP rotation failed",
+    ip_before: ipBefore,
+    steps,
+    ...(firstFailure?.retryAfterMs !== undefined ? { retryAfterMs: firstFailure.retryAfterMs } : {}),
   }
 }
+
+function parseConfig(path: string):
+  | { httpPort: number; httpUser: string; httpPass: string; socksPort: number }
+  | undefined {
+  try {
+    const text = readFileSync(path, "utf8")
+    const section = (name: string) => {
+      const re = new RegExp(`\\[${name}\\]\\s*([\\s\\S]*?)(?=\\n\\[|$)`)
+      return re.exec(text)?.[1] ?? ""
+    }
+    const value = (block: string, key: string) =>
+      new RegExp(`^\\s*${key}\\s*=\\s*(.+)$`, "m").exec(block)?.[1]?.trim()
+    const http = section("http")
+    const socks = section("Socks5")
+    const httpPort = Number(value(http, "BindAddress")?.split(":")[1])
+    const socksPort = Number(value(socks, "BindAddress")?.split(":")[1])
+    const httpUser = value(http, "Username")
+    const httpPass = value(http, "Password")
+    if (!httpPort || !socksPort || !httpUser || !httpPass) return undefined
+    return { httpPort, httpUser, httpPass, socksPort }
+  } catch {
+    return undefined
+  }
+}
+
+export const WARP_VERSIONS = { wireproxy: WIREPROXY_VERSION, wgcf: WGCF_VERSION } as const

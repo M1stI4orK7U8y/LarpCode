@@ -2098,13 +2098,13 @@ export type InstallationUpdateAvailable = {
   data: { version: string }
 }
 
-export type LarpcodeFallbackUsed = {
+export type LarpcodeEgressUpdated = {
   id: EventID
   created: number
   metadata?: { [x: string]: any }
-  type: "larpcode.fallback.used"
+  type: "larpcode.egress.updated"
   location?: LocationRef
-  data: { provider: "deepseek" | "pollinations"; at: number }
+  data: { state: JsonValue }
 }
 
 export type VcsBranchUpdated = {
@@ -2991,7 +2991,7 @@ export type V2Event =
   | TuiSessionSelect
   | InstallationUpdated
   | InstallationUpdateAvailable
-  | LarpcodeFallbackUsed
+  | LarpcodeEgressUpdated
   | VcsBranchUpdated
   | McpStatusChanged
   | McpResourcesChanged
@@ -4498,7 +4498,7 @@ export type EventSubscribeInput = {
         | "tui.session.select"
         | "installation.updated"
         | "installation.update-available"
-        | "larpcode.fallback.used"
+        | "larpcode.egress.updated"
         | "vcs.branch.updated"
         | "mcp.status.changed"
         | "mcp.resources.changed"

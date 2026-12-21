@@ -1,0 +1,248 @@
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import {
+  EgressNotReadyError,
+  clientDescriptor,
+  diagLogPath,
+  getEgressSnapshot,
+  logEgressDecision,
+  markEgressRequest,
+  publicEgressState,
+  resetEgressSnapshot,
+  safeEndpoint,
+  setEgressSnapshot,
+  subscribeEgress,
+  updateEgressSnapshot,
+  writeDiag,
+  type EgressSnapshot,
+} from "../src/larpcode-egress-state.js"
+
+const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-egress-state-test-"))
+const envKeys = ["XDG_DATA_HOME", "LARPCODE_DIAG"] as const
+const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
+  (typeof envKeys)[number],
+  string | undefined
+>
+process.env.XDG_DATA_HOME = dataRoot
+
+afterAll(() => {
+  for (const key of envKeys) {
+    if (saved[key] === undefined) delete process.env[key]
+    else process.env[key] = saved[key]
+  }
+  fs.rmSync(dataRoot, { recursive: true, force: true })
+})
+
+beforeEach(() => {
+  resetEgressSnapshot()
+  delete process.env.LARPCODE_DIAG
+  fs.rmSync(diagLogPath(), { force: true })
+})
+
+afterEach(() => {
+  resetEgressSnapshot()
+  delete process.env.LARPCODE_DIAG
+})
+
+const warpSnapshot: EgressSnapshot = {
+  mode: "warp",
+  phase: "ready",
+  exitIp: "203.0.113.20",
+  verifiedAt: 1_000,
+  rotatedAt: 900,
+  step: "probe",
+  error: "note",
+  retryable: false,
+  installing: { id: "wireproxy", name: "wireproxy", version: "1.1.3" },
+  lastRotation: { status: "rotated", ipBefore: "203.0.113.10", ipAfter: "203.0.113.20", at: 900 },
+  lastRequest: { host: "api.kilo.ai", route: "warp", reason: "selected", at: 950 },
+  warp: {
+    httpUrl: "http://httpuser:httppass@127.0.0.1:41001",
+    socksUrl: "socks5://socksuser:sockspass@127.0.0.1:41002",
+    healthPort: 41003,
+    exitIp: "203.0.113.20",
+  },
+  tor: { socksUrl: "socks5://127.0.0.1:42001", httpUrl: "http://127.0.0.1:42003", controlPort: 42002 },
+}
+
+const torSnapshot: EgressSnapshot = {
+  mode: "tor",
+  phase: "active",
+  exitIp: "198.51.100.30",
+  verifiedAt: 2_000,
+  activeAt: 2_100,
+  tor: {
+    socksUrl: "socks5://127.0.0.1:43001",
+    httpUrl: "http://127.0.0.1:43003",
+    httpPort: 43003,
+    controlPort: 43002,
+    exitIp: "198.51.100.30",
+  },
+}
+
+describe("egress snapshot registry", () => {
+  test("starts in Direct off and notifies subscribers of updates", () => {
+    expect(getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+    const seen: string[] = []
+    const unsubscribe = subscribeEgress((value) => seen.push(`${value.mode}:${value.phase}`))
+    setEgressSnapshot({ mode: "warp", phase: "starting" })
+    updateEgressSnapshot({ phase: "ready", exitIp: "203.0.113.1" })
+    updateEgressSnapshot((current) => ({ ...current, phase: "active" }))
+    unsubscribe()
+    setEgressSnapshot({ mode: "direct", phase: "off" })
+    expect(seen).toEqual(["warp:starting", "warp:ready", "warp:active"])
+    expect(getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+  })
+
+  test("a failing subscriber cannot break routing updates", () => {
+    const seen: string[] = []
+    const unsubscribeBad = subscribeEgress(() => {
+      throw new Error("observer failed")
+    })
+    const unsubscribeGood = subscribeEgress((value) => seen.push(value.phase))
+    expect(() => setEgressSnapshot({ mode: "tor", phase: "starting" })).not.toThrow()
+    expect(seen).toEqual(["starting"])
+    unsubscribeBad()
+    unsubscribeGood()
+  })
+
+  test("public projection strips credentials and marks readiness from phase", () => {
+    const state = publicEgressState(warpSnapshot)
+    expect(state).toMatchObject({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.20",
+      step: "probe",
+      error: "note",
+      retryable: false,
+      warp: { host: "127.0.0.1", httpPort: 41001, socksPort: 41002, ready: true },
+      tor: { host: "127.0.0.1", socksPort: 42001, httpPort: 42003, controlPort: 42002, ready: true },
+      installing: { id: "wireproxy", name: "wireproxy", version: "1.1.3" },
+      lastRotation: warpSnapshot.lastRotation,
+      lastRequest: warpSnapshot.lastRequest,
+    })
+    const serialized = JSON.stringify(state)
+    expect(serialized).not.toContain("httpuser")
+    expect(serialized).not.toContain("httppass")
+    expect(serialized).not.toContain("socksuser")
+    expect(serialized).not.toContain("sockspass")
+    expect(state.warp).not.toHaveProperty("httpUrl")
+    expect(state.warp).not.toHaveProperty("socksUrl")
+    expect(state.tor).not.toHaveProperty("socksUrl")
+    expect(state.tor).not.toHaveProperty("httpUrl")
+
+    expect(publicEgressState({ ...warpSnapshot, phase: "starting" }).warp?.ready).toBe(false)
+    expect(publicEgressState({ ...warpSnapshot, phase: "failed" }).warp?.ready).toBe(false)
+    expect(publicEgressState({ ...warpSnapshot, phase: "active" }).warp?.ready).toBe(true)
+  })
+
+  test("client descriptor exposes proxy credentials only for the selected ready tunnel", () => {
+    const warp = clientDescriptor(warpSnapshot)
+    expect(warp.ready).toBe(true)
+    expect(warp.warp).toEqual({
+      httpUrl: "http://httpuser:httppass@127.0.0.1:41001",
+      socksUrl: "socks5://socksuser:sockspass@127.0.0.1:41002",
+      healthPort: 41003,
+    })
+    expect(warp.tor).toBeUndefined()
+
+    const tor = clientDescriptor(torSnapshot)
+    expect(tor.ready).toBe(true)
+    expect(tor.warp).toBeUndefined()
+    expect(tor.tor).toEqual({
+      socksUrl: "socks5://127.0.0.1:43001",
+      httpUrl: "http://127.0.0.1:43003",
+      httpPort: 43003,
+      controlPort: 43002,
+    })
+
+    expect(clientDescriptor({ ...warpSnapshot, phase: "starting" }).ready).toBe(false)
+    expect(clientDescriptor({ ...warpSnapshot, phase: "rotating" }).ready).toBe(false)
+    expect(clientDescriptor({ ...warpSnapshot, phase: "failed" }).ready).toBe(false)
+    expect(clientDescriptor({ ...torSnapshot, phase: "stopping" }).ready).toBe(false)
+    expect(clientDescriptor({ mode: "direct", phase: "off", warp: warpSnapshot.warp }).ready).toBe(false)
+  })
+
+  test("active is entered only after a model request through the ready matching tunnel", () => {
+    setEgressSnapshot(warpSnapshot)
+    expect(markEgressRequest("direct", "api.kilo.ai")).toMatchObject({ phase: "ready" })
+    expect(markEgressRequest("tor", "api.opencode.ai")).toMatchObject({ phase: "ready" })
+    expect(getEgressSnapshot().phase).toBe("ready")
+
+    const active = markEgressRequest("warp", "api.kilo.ai", "selected")
+    expect(active.phase).toBe("active")
+    expect(active.activeAt).toBeNumber()
+    expect(active.lastRequest).toMatchObject({ host: "api.kilo.ai", route: "warp", reason: "selected" })
+    const activeAt = active.activeAt
+
+    const second = markEgressRequest("warp", "api.opencode.ai", "tor-host")
+    expect(second.phase).toBe("active")
+    expect(second.activeAt).toBe(activeAt)
+    expect(second.lastRequest?.host).toBe("api.opencode.ai")
+
+    setEgressSnapshot({ mode: "warp", phase: "starting" })
+    expect(markEgressRequest("warp", "api.kilo.ai")).toMatchObject({ phase: "starting" })
+  })
+
+  test("not-ready errors carry the tunnel label, step, error, and retryability", () => {
+    const error = new EgressNotReadyError({
+      mode: "warp",
+      phase: "failed",
+      step: "trace",
+      error: "warp=off",
+    })
+    expect(error).toBeInstanceOf(Error)
+    expect(error.name).toBe("EgressNotReadyError")
+    expect(error.message).toBe(
+      "WARP is not ready: trace: warp=off. Open Network settings or switch to Direct.",
+    )
+    expect(error.mode).toBe("warp")
+    expect(error.phase).toBe("failed")
+    expect(error.step).toBe("trace")
+    expect(error.retryable).toBe(true)
+
+    const detail = new EgressNotReadyError({ mode: "tor", phase: "starting", retryable: false }, "timed out")
+    expect(detail.message).toBe("Tor is not ready: timed out. Open Network settings or switch to Direct.")
+    expect(detail.retryable).toBe(false)
+
+    const period = new EgressNotReadyError({
+      mode: "warp",
+      phase: "failed",
+      step: "trace",
+      error: "trace probe timed out.",
+    })
+    expect(period.message).toBe(
+      "WARP is not ready: trace: trace probe timed out. Open Network settings or switch to Direct.",
+    )
+
+    const bare = new EgressNotReadyError({ mode: "warp", phase: "starting" })
+    expect(bare.message).toBe("WARP is not ready. Open Network settings or switch to Direct.")
+  })
+})
+
+describe("egress diagnostics", () => {
+  test("safeEndpoint strips credentials and rejects malformed URLs", () => {
+    expect(safeEndpoint("http://user:secret@127.0.0.1:41001/path?q=1")).toBe("127.0.0.1:41001")
+    expect(safeEndpoint("not a url")).toBeUndefined()
+    expect(safeEndpoint(undefined)).toBeUndefined()
+  })
+
+  test("per-request route lines require LARPCODE_DIAG=1 while state lines always write", () => {
+    setEgressSnapshot({ mode: "warp", phase: "starting", step: "Starting WARP" })
+    expect(fs.readFileSync(diagLogPath(), "utf8")).toContain("[egress] state mode=warp phase=starting")
+
+    logEgressDecision("api.kilo.ai", { route: "warp", reason: "selected" }, "127.0.0.1:41001")
+    expect(fs.readFileSync(diagLogPath(), "utf8")).not.toContain("host=api.kilo.ai")
+
+    process.env.LARPCODE_DIAG = "1"
+    logEgressDecision("api.kilo.ai", { route: "warp", reason: "selected" }, "127.0.0.1:41001")
+    const line = fs.readFileSync(diagLogPath(), "utf8")
+    expect(line).toContain("[egress] host=api.kilo.ai route=warp reason=selected proxy=127.0.0.1:41001")
+    expect(line).not.toContain("secret")
+
+    writeDiag("[test] explicit line")
+    expect(fs.readFileSync(diagLogPath(), "utf8")).toContain("[test] explicit line")
+  })
+})

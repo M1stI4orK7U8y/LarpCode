@@ -15,12 +15,17 @@ export type LocalService = {
   readonly compatible: boolean
 }
 
+/** Whether a registration satisfies an optional identity predicate. */
+export function matchesInfo(info: Info, options: DiscoverOptions) {
+  return options.match ? options.match(info) : true
+}
+
 /**
  * What `ensure()` does with a registered service that answered: return it, keep polling while
- * it starts, replace it because its version does not meet the requirement, or fail.
+ * it starts, replace it because its version or identity does not meet the requirement, or fail.
  */
 export function decide(service: LocalService, options: DiscoverOptions) {
-  if (!matchesVersion(service.version, options))
+  if (!matchesVersion(service.version, options) || !matchesInfo(service.info, options))
     return { _tag: "replace", pty: service.state === "ready" ? "handoff" : "clear" } as const
   if (!service.compatible)
     return fail(

@@ -5,7 +5,7 @@ import { contenderPool, spawnServiceContender } from "../service-contender.js"
 import { defaultEnsureTiming, ensureTiming, type EnsureTiming } from "../service-timing.js"
 import { matchesVersion } from "../service-version.js"
 import { PtyHandoff } from "../pty-handoff.js"
-import { decide, fallback, headers, probeResult, same, type LocalService } from "../service-probe.js"
+import { decide, fallback, headers, matchesInfo, probeResult, same, type LocalService } from "../service-probe.js"
 
 export * from "../service.js"
 export { headers }
@@ -28,7 +28,8 @@ export const discover = Effect.fn("service.discover")(function* (options: Discov
     (entry) =>
       entry.service?.state === "ready" &&
       entry.service.compatible &&
-      matchesVersion(entry.service.version, options),
+      matchesVersion(entry.service.version, options) &&
+      matchesInfo(entry.info, options),
   )?.service
   if (found === undefined) return undefined
   return found.endpoint
@@ -164,6 +165,7 @@ export const Info = Schema.Struct({
   url: Schema.String,
   pid: Schema.Int.check(Schema.isGreaterThan(0)),
   password: Schema.optional(Schema.String),
+  executable: Schema.optional(Schema.String),
 })
 
 const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(Info))
@@ -237,7 +239,7 @@ function rank(entry: Registration, options: DiscoverOptions) {
   if (entry.service === undefined) return 0
   const { service } = entry
   if (!service.compatible) return service.state === "ready" ? 1 : 0
-  const matches = matchesVersion(service.version, options)
+  const matches = matchesVersion(service.version, options) && matchesInfo(entry.info, options)
   if (service.state === "ready") return matches ? 6 : 5
   if (service.state === "waiting") return matches ? 4 : 3
   return matches ? 2 : 1

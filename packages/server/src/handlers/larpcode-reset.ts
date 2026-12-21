@@ -7,8 +7,8 @@ import { randomBytes as nodeRandomBytes } from "node:crypto"
 import * as os from "node:os"
 import * as path from "node:path"
 import { rotateEgress } from "@opencode/core/larpcode-egress"
+import { resetAutoRotateState } from "@opencode/core/plugin/larpcode-auto-rotate"
 import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
-import * as LarpcodeImpersonateFetch from "@opencode/util/larpcode-impersonate-fetch"
 
 // LarpCode: side-channel routes the Reset button and the Abliterated setting
 // call. There is no license, activation or signed-directive layer here: the
@@ -16,14 +16,15 @@ import * as LarpcodeImpersonateFetch from "@opencode/util/larpcode-impersonate-f
 //
 // Shallow (default): zeroes aggregate token / cost columns on every session_v2
 // row and purges the three usage event types. Local-only — Console budgets are
-// untouched.
+// untouched. `?mode=rotate` additionally rotates the selected egress (WARP
+// registration or Tor circuit) without the destructive deep wipe.
 //
 // Deep (?deep=1, ?mode=fresh, ?mode=fast or ?mode=deep): drops every row from
 // every table that would make this install look recognisable to opencode.ai —
 // sessions, projects, events, kv. Runs entirely in-process: snapshot the DB,
 // wipe, checkpoint the WAL, rotate the local fingerprint, rotate egress
-// (Tor/WARP when available), then return a structured result. The renderer
-// reloads when the call returns.
+// (Tor/WARP when available), then return a structured result. Callers decide
+// what to do next; the route never triggers a renderer reload.
 //
 // jsonUnsafe (not json) because json() returns Effect<HttpServerResponse> —
 // yielding Effect<Effect<Response>> breaks the Node adapter's response reader.
@@ -59,6 +60,25 @@ const preflight = Effect.gen(function* () {
   })
 })
 
+const VALIDATION_ERROR =
+  /^(?:preset name|preset content|preset limit|unknown preset|a custom set|unknown profile|content exceeds)/
+
+function contentPayload(model: LarpcodeAbliterated.ModelRef | undefined) {
+  return {
+    ok: true,
+    enabled: LarpcodeAbliterated.enabled(),
+    custom: LarpcodeAbliterated.custom(),
+    selection: LarpcodeAbliterated.selection(),
+    profiles: LarpcodeAbliterated.profiles(),
+    active: LarpcodeAbliterated.activeProfile(model),
+    content: LarpcodeAbliterated.content(model),
+    max: LarpcodeAbliterated.MaxContentLength,
+    maxPresets: LarpcodeAbliterated.MaxPresets,
+    maxName: LarpcodeAbliterated.MaxNameLength,
+    catalog: LarpcodeAbliterated.catalogStatus(),
+  }
+}
+
 export const larpcodePreflight = preflight
 
 export const LarpcodeResetLayer = HttpRouter.use((router) =>
@@ -67,12 +87,11 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
     // file under <data-dir>/session-backups/<timestamp>.db. One VACUUM INTO
     // call writes a complete copy (every table, every blob, every row) with
     // no WAL dependency, so the file can be opened offline or swapped back
-    // into place with a straight copy. Called by the Usage reset pill BEFORE
-    // the deep wipe; a failure here aborts the reset so sessions are never
-    // lost silently.
+    // into place with a straight copy. Explicit deep-reset callers can request
+    // a backup before the wipe; a failure here aborts the backup request so
+    // sessions are never lost silently.
     yield* router.add("OPTIONS", "/_larpcode/export-sessions", preflight)
     yield* router.add("OPTIONS", "/_larpcode/reset-limits", preflight)
-    yield* router.add("OPTIONS", "/_larpcode/free-route/retry", preflight)
     yield* router.add("OPTIONS", "/_larpcode/abliterated", preflight)
     yield* router.add("OPTIONS", "/_larpcode/abliterated/content", preflight)
     yield* router.add(
@@ -82,17 +101,8 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const request = yield* HttpServerRequest.HttpServerRequest
         const url = new URL(request.url, "http://localhost")
         const model = LarpcodeAbliterated.modelRef(url.searchParams.get("provider"), url.searchParams.get("model"))
-        return HttpServerResponse.jsonUnsafe({
-          ok: true,
-          enabled: LarpcodeAbliterated.enabled(),
-          custom: LarpcodeAbliterated.custom(),
-          selection: LarpcodeAbliterated.selection(),
-          profiles: LarpcodeAbliterated.profiles(),
-          active: LarpcodeAbliterated.activeProfile(model),
-          content: LarpcodeAbliterated.content(model),
-          default: LarpcodeAbliterated.DefaultContent,
-          max: LarpcodeAbliterated.MaxContentLength,
-        })
+        LarpcodeAbliterated.refreshCatalogInBackground()
+        return HttpServerResponse.jsonUnsafe(contentPayload(model))
       }),
     )
     yield* router.add(
@@ -100,6 +110,8 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
       "/_larpcode/abliterated/content",
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest
+        const url = new URL(request.url, "http://localhost")
+        const model = LarpcodeAbliterated.modelRef(url.searchParams.get("provider"), url.searchParams.get("model"))
         const parsed = yield* Effect.result(request.json)
         if (parsed._tag === "Failure")
           return HttpServerResponse.jsonUnsafe({ ok: false, error: "invalid JSON body" }, { status: 400 })
@@ -109,11 +121,51 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const profile = typeof input.profile === "string" ? input.profile : undefined
         const reset = input.reset === true
         const content = typeof input.content === "string" ? input.content : undefined
-        if (Number(profile !== undefined) + Number(reset) + Number(content !== undefined) !== 1)
+        const deletePreset = typeof input.deletePreset === "string" ? input.deletePreset : undefined
+        if (input.refreshCatalog !== undefined && typeof input.refreshCatalog !== "boolean")
+          return HttpServerResponse.jsonUnsafe({ ok: false, error: "refreshCatalog must be a boolean" }, { status: 400 })
+        const refreshCatalog = input.refreshCatalog === true
+        let preset: { id?: string; name: string; content: string; description?: string } | undefined
+        if (input.preset !== undefined) {
+          if (!input.preset || typeof input.preset !== "object" || Array.isArray(input.preset))
+            return HttpServerResponse.jsonUnsafe({ ok: false, error: "preset must be an object" }, { status: 400 })
+          const value = input.preset as Record<string, unknown>
+          if (typeof value.name !== "string" || typeof value.content !== "string")
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "preset requires name and content strings" },
+              { status: 400 },
+            )
+          if (value.id !== undefined && typeof value.id !== "string")
+            return HttpServerResponse.jsonUnsafe({ ok: false, error: "preset id must be a string" }, { status: 400 })
+          if (value.description !== undefined && typeof value.description !== "string")
+            return HttpServerResponse.jsonUnsafe({ ok: false, error: "preset description must be a string" }, { status: 400 })
+          preset = {
+            ...(value.id !== undefined ? { id: value.id } : {}),
+            name: value.name,
+            content: value.content,
+            ...(value.description !== undefined ? { description: value.description } : {}),
+          }
+        }
+        const actions = [
+          profile !== undefined,
+          reset,
+          content !== undefined,
+          preset !== undefined,
+          deletePreset !== undefined,
+          refreshCatalog,
+        ]
+        if (actions.filter(Boolean).length !== 1)
           return HttpServerResponse.jsonUnsafe(
-            { ok: false, error: "exactly one of profile, content, or reset is required" },
+            {
+              ok: false,
+              error: "exactly one of profile, content, reset, preset, deletePreset, or refreshCatalog is required",
+            },
             { status: 400 },
           )
+        if (refreshCatalog) {
+          const refresh = yield* Effect.promise(() => LarpcodeAbliterated.refreshCatalog())
+          return HttpServerResponse.jsonUnsafe({ ...contentPayload(model), refresh })
+        }
         if (profile !== undefined && !LarpcodeAbliterated.hasProfile(profile))
           return HttpServerResponse.jsonUnsafe({ ok: false, error: `unknown profile: ${profile}` }, { status: 400 })
         if (content !== undefined && content.length > LarpcodeAbliterated.MaxContentLength)
@@ -121,40 +173,64 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
             { ok: false, error: `content exceeds ${LarpcodeAbliterated.MaxContentLength} characters` },
             { status: 413 },
           )
+        if (preset && preset.content.length > LarpcodeAbliterated.MaxContentLength)
+          return HttpServerResponse.jsonUnsafe(
+            { ok: false, error: `preset content exceeds ${LarpcodeAbliterated.MaxContentLength} characters` },
+            { status: 413 },
+          )
         const result = yield* Effect.result(
           Effect.try({
             try: () => {
-              if (profile !== undefined) LarpcodeAbliterated.setProfile(profile)
-              else if (reset) LarpcodeAbliterated.resetContent()
-              else LarpcodeAbliterated.setContent(content ?? "")
+              if (profile !== undefined) {
+                LarpcodeAbliterated.setProfile(profile)
+              } else if (reset) {
+                LarpcodeAbliterated.resetContent()
+              } else if (content !== undefined) {
+                LarpcodeAbliterated.setContent(content)
+              } else if (preset) {
+                const saved = LarpcodeAbliterated.savePreset(
+                  preset.name,
+                  preset.content,
+                  preset.id,
+                  preset.description,
+                )
+                LarpcodeAbliterated.setProfile(saved.id)
+              } else if (deletePreset !== undefined) {
+                if (!LarpcodeAbliterated.deletePreset(deletePreset)) throw new Error(`unknown preset: ${deletePreset}`)
+              }
             },
             catch: (cause) => cause,
           }),
         )
-        if (result._tag === "Failure")
+        if (result._tag === "Failure") {
+          const message = result.failure instanceof Error ? result.failure.message : String(result.failure)
+          if (VALIDATION_ERROR.test(message) || message.startsWith("unknown preset"))
+            return HttpServerResponse.jsonUnsafe({ ok: false, error: message }, { status: 400 })
           return HttpServerResponse.jsonUnsafe(
             { ok: false, error: `could not write instructions: ${String(result.failure)}` },
             { status: 500 },
           )
-        return HttpServerResponse.jsonUnsafe({
-          ok: true,
-          custom: LarpcodeAbliterated.custom(),
-          selection: LarpcodeAbliterated.selection(),
-          active: LarpcodeAbliterated.activeProfile(),
-          length: LarpcodeAbliterated.content().length,
-        })
+        }
+        return HttpServerResponse.jsonUnsafe(contentPayload(model))
       }),
     )
     yield* router.add(
       "GET",
       "/_larpcode/abliterated",
       Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const url = new URL(request.url, "http://localhost")
+        const model = LarpcodeAbliterated.modelRef(url.searchParams.get("provider"), url.searchParams.get("model"))
+        LarpcodeAbliterated.refreshCatalogInBackground()
         return HttpServerResponse.jsonUnsafe({
           ok: true,
           enabled: LarpcodeAbliterated.enabled(),
+          custom: LarpcodeAbliterated.custom(),
           selection: LarpcodeAbliterated.selection(),
           profiles: LarpcodeAbliterated.profiles(),
-          active: LarpcodeAbliterated.activeProfile(),
+          active: LarpcodeAbliterated.activeProfile(model),
+          length: LarpcodeAbliterated.content(model).length,
+          catalog: LarpcodeAbliterated.catalogStatus(),
         })
       }),
     )
@@ -164,6 +240,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest
         const url = new URL(request.url, "http://localhost")
+        const model = LarpcodeAbliterated.modelRef(url.searchParams.get("provider"), url.searchParams.get("model"))
         const enabled = url.searchParams.get("enabled") === "1"
         const result = yield* Effect.result(
           Effect.try({
@@ -177,24 +254,14 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
             { status: 500 },
           )
         }
-        return HttpServerResponse.jsonUnsafe({ ok: true, enabled })
-      }),
-    )
-    yield* router.add(
-      "GET",
-      "/_larpcode/free-route",
-      Effect.sync(() =>
-        HttpServerResponse.jsonUnsafe({ ok: true, freeRoute: LarpcodeImpersonateFetch.freeRouteStatus() }),
-      ),
-    )
-    yield* router.add(
-      "POST",
-      "/_larpcode/free-route/retry",
-      Effect.sync(() => {
-        // Clear only the local routing decision. The upstream shared pool is
-        // still authoritative; the next request simply probes it again.
-        LarpcodeImpersonateFetch.clearFreeLimit()
-        return HttpServerResponse.jsonUnsafe({ ok: true, freeRoute: LarpcodeImpersonateFetch.freeRouteStatus() })
+        return HttpServerResponse.jsonUnsafe({
+          ok: true,
+          enabled,
+          custom: LarpcodeAbliterated.custom(),
+          selection: LarpcodeAbliterated.selection(),
+          profiles: LarpcodeAbliterated.profiles(),
+          active: LarpcodeAbliterated.activeProfile(model),
+        })
       }),
     )
     yield* router.add(
@@ -242,10 +309,6 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         // bucket in production.
         const deep = url.searchParams.get("deep") === "1" || mode === "fresh" || mode === "fast" || mode === "deep"
         const nukeCredentials = url.searchParams.get("nuke-credentials") === "1"
-        // A reset is the user's explicit "try again now" gesture. Drop the
-        // local free-limit cooldown before doing any work so the next model
-        // request probes opencode.ai instead of replaying the cached refusal.
-        LarpcodeImpersonateFetch.clearFreeLimit()
         diagWrite(`[reset] start mode=${mode ?? "default"} deep=${deep}`)
 
         // Database.Service pull is wrapped in Either so a dependency-
@@ -281,10 +344,22 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
                      'session.usage.recorded@1'
                    )`,
           )
+          // A usage reset also clears the in-memory auto-rotate cooldown,
+          // probe and waiting-chat state. Waiting chats resume directly and
+          // the persisted probe store is removed; sessions and drafts stay.
+          resetAutoRotateState()
+          diagWrite("[reset] auto-rotate state cleared")
+          // mode=rotate is the TUI usage reset: clear local counters/cooldowns
+          // and rotate the selected egress (new Tor circuit / WARP registration)
+          // without the destructive deep wipe. The bare shallow reset stays
+          // counters-only for CLI and older callers.
+          const egress =
+            mode === "rotate" ? yield* Effect.promise(() => rotateEgress(undefined, { manual: true })) : undefined
+          if (egress) diagWrite(`[reset] rotate egress=${egress.mode}/${egress.status}`)
           return HttpServerResponse.jsonUnsafe({
             ok: true,
             deep: false,
-            freeRoute: LarpcodeImpersonateFetch.freeRouteStatus(),
+            ...(egress ? { egress, warp: egress } : {}),
           })
         }
 
@@ -374,11 +449,16 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           diagWrite("[reset] wal_checkpoint TRUNCATE ok")
         }
 
+        // Clear auto-rotate cooldown/probe/waiting state alongside the wipe;
+        // the egress rotation below is a manual action and starts clean.
+        resetAutoRotateState()
+        diagWrite("[reset] auto-rotate state cleared")
+
         // Egress rotation last: it is the slow step (~10-30s on a cold Tor
         // start), and it must not prevent the local wipe from being reported.
         // `warp` stays as the response key for older renderers; `egress`
         // names the real route (WARP or Tor) the current build selected.
-        const egress = yield* Effect.promise(() => rotateEgress())
+        const egress = yield* Effect.promise(() => rotateEgress(undefined, { manual: true }))
         diagWrite(`[reset] done egress=${egress.mode}/${egress.status}`)
 
         return HttpServerResponse.jsonUnsafe({
@@ -393,7 +473,6 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           fingerprint_nonce_prefix: fingerprint.nonce.slice(0, 12),
           warp: egress,
           egress,
-          freeRoute: LarpcodeImpersonateFetch.freeRouteStatus(),
         })
       }).pipe(
         // Bulletproof outer guard. ANY uncaught Effect failure or defect

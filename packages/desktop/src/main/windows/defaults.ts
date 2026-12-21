@@ -1,42 +1,38 @@
-import { resolveThemeVariant } from "@opencode/ui/theme/resolve"
-import type { DesktopTheme } from "@opencode/ui/theme/types"
 import { desktopZoomLevels } from "@opencode/app/desktop-menu"
 import { nativeTheme, type BrowserWindowConstructorOptions } from "electron"
 import { Predicate } from "effect"
-import oc2ThemeJson from "../../../../ui/src/theme/themes/oc-2.json"
 import { BACKGROUND_COLOR_KEY, ZOOM_LEVEL_KEY } from "../storage/keys"
 import { getStore } from "../storage/store"
 
 // Frame defaults shared by the early window (created on ready, before the renderer exists) and the
 // full window setup in appearance.ts, so both draw the same frame.
 
-// SAFETY: oc-2.json is the bundled default theme, which the UI package loads as a DesktopTheme too.
-const oc2Theme = oc2ThemeJson as DesktopTheme
-
-// Match the renderer's 36px titlebar plus its former 8px content inset.
+// Match the renderer's 44px titlebar and the native Windows overlay.
 export const titlebarHeight = 44
+
+const DEFAULT_DARK_BACKGROUND = "#101214"
+const DEFAULT_LIGHT_BACKGROUND = "#f8f7f3"
 
 export function tone() {
   return nativeTheme.shouldUseDarkColors ? "dark" : "light"
 }
 
-// The colour the renderer reported on its last run, or the default theme's for the system tone, so
-// a window shown before the renderer paints already has the right background. Resolving a palette
-// costs tens of milliseconds before the first window, so it only happens when nothing is stored.
+// The colour the renderer reported on its last run, or the default kit's for the system tone, so
+// a window shown before the renderer paints already has the right background.
 export function storedBackgroundColor() {
   const saved = savedBackgroundColor()
 
   if (saved !== undefined) return saved
-  const dark = tone() === "dark"
 
-  return resolveThemeVariant(dark ? oc2Theme.dark : oc2Theme.light, dark)["background-base"]
+  return tone() === "dark" ? DEFAULT_DARK_BACKGROUND : DEFAULT_LIGHT_BACKGROUND
 }
 
-// The colour the renderer reported on its last run, if it ever did.
+// The colour the renderer reported on its last run, if it ever did. A legacy transparent
+// value from the removed Clear kit is ignored so those windows boot opaque.
 export function savedBackgroundColor() {
   const stored = getStore().get(BACKGROUND_COLOR_KEY)
 
-  return Predicate.isString(stored) ? stored : undefined
+  return Predicate.isString(stored) && stored !== "#00000000" && stored !== "transparent" ? stored : undefined
 }
 
 // The zoom level chosen in settings or with Zoom In and Zoom Out, or 100% when none was saved.

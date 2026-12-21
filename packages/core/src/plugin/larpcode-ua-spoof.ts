@@ -2,7 +2,7 @@ export * as LarpcodeUASpoofPlugin from "./larpcode-ua-spoof.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
 import { Effect } from "effect"
-import { ensureEgress } from "../larpcode-egress.js"
+import { startEgressService } from "../larpcode-egress-service.js"
 
 // LarpCode wire-identity guard for opencode.ai.
 //
@@ -19,16 +19,13 @@ import { ensureEgress } from "../larpcode-egress.js"
 // `x-opencode-client: cli`, and `App.useragent` advertising a compatible
 // OpenCode version). This plugin deliberately leaves those values alone.
 //
-// It also starts the configured egress guard: WARP is connected before the
-// first model request when possible, and Tor routing is installed when the
-// user selected Tor. The ensure is fire-and-forget so a slow tunnel never
-// blocks the UI from opening; the request path and auto-rotate still enforce
-// the route if the first startup attempt is still in flight.
+// It also starts the server-owned egress service: WARP/Tor readiness is
+// proven asynchronously and the shared router fails closed until then.
 export const Plugin = define({
   id: "larpcode.spoof.user-agent",
   effect: Effect.fn("LarpcodeUASpoofPlugin")(function* () {
-    void ensureEgress().catch(() => {
-      /* logged inside ensureEgress */
+    void startEgressService().catch(() => {
+      /* startup errors are published through the shared egress snapshot */
     })
     yield* Effect.logInfo(
       "larpcode-ua-spoof: official wire identity preserved (no header rewriting); egress ensure started",

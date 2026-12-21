@@ -639,6 +639,9 @@
         fill="currentColor"
       ></path>
     </symbol>
+    <symbol viewBox="0 0 24 24" fill="none" id="larpcode">
+      <path d="M5 4h3.5v12H19v4H5V4Z" fill="currentColor"></path>
+    </symbol>
     <symbol viewBox="0 0 24 24" fill="none" id="kilo">
       <path d="M5 3v18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"></path>
       <path

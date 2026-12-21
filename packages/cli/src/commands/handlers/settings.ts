@@ -15,6 +15,7 @@ import { ServerConnection } from "../../services/server-connection"
 import { errorMessage } from "../../util/error"
 import { redactConfig } from "./debug/redact"
 import { request } from "./stats"
+import { compactStatus, readState } from "./egress/shared"
 
 const handler = Effect.fn("cli.settings")(function* (input: Runtime.Input<typeof Commands.commands.settings>) {
   const server = yield* ServerConnection.resolve()
@@ -29,6 +30,9 @@ const handler = Effect.fn("cli.settings")(function* (input: Runtime.Input<typeof
     if (entry.type !== "document") continue
     Object.assign(resolved, entry.info)
   }
+  const egressState = yield* Effect.promise(() =>
+    readState({ endpoint: server.endpoint, url: server.endpoint.url }),
+  ).pipe(Effect.option)
   const report = {
     cli: yield* config.get(),
     server: redactConfig(resolved) as Record<string, unknown>,
@@ -38,6 +42,7 @@ const handler = Effect.fn("cli.settings")(function* (input: Runtime.Input<typeof
       sources: LarpcodeSettings.sources(),
       autoJb: autoJb(global.data),
       dependencies: inspect(),
+      egressState: Option.getOrUndefined(egressState) ?? null,
       settingsPath: LarpcodeSettings.filePath(),
     },
     environment: environment(),
@@ -81,6 +86,7 @@ type Report = {
     sources: Record<LarpcodeSettings.Key, LarpcodeSettings.Source>
     autoJb: AutoJb
     dependencies: ReturnType<typeof inspect>
+    egressState: import("@opencode/util/larpcode-egress-state").PublicEgressState | null
     settingsPath: string
   }
   environment: Record<string, string>
@@ -101,7 +107,6 @@ function render(report: Report, cliPath: string) {
     "LARPCODE",
     row("autoRotate", `${onOff(larpcode.settings.autoRotate)} (${larpcode.sources.autoRotate})`),
     row("autoRotateMaxPerHour", String(larpcode.settings.autoRotateMaxPerHour)),
-    row("freeFallback", `${onOff(larpcode.settings.freeFallback)} (${larpcode.sources.freeFallback})`),
     row("egress", `${larpcode.settings.egress} (${larpcode.sources.egress})`),
     row("forceTor", `${onOff(larpcode.settings.forceTor)} (legacy alias)`),
     row(
@@ -112,6 +117,27 @@ function render(report: Report, cliPath: string) {
     ),
     row("settings", larpcode.settingsPath),
   )
+
+  lines.push("", "EGRESS")
+  if (larpcode.egressState) {
+    const state = larpcode.egressState
+    lines.push(
+      `  ${compactStatus(state)}`,
+      row("state", [state.phase, state.exitIp ? `exit ${state.exitIp}` : undefined, state.step].filter(Boolean).join(" · ")),
+    )
+    if (state.lastRequest) lines.push(row("last request", `${state.lastRequest.host} · ${state.lastRequest.route}`))
+    if (state.lastRotation) {
+      lines.push(
+        row(
+          "last rotation",
+          `${state.lastRotation.status} · ${state.lastRotation.ipBefore ?? "—"} → ${state.lastRotation.ipAfter ?? "—"}`,
+        ),
+      )
+    }
+    if (state.error) lines.push(row("error", state.error))
+  } else {
+    lines.push(row("state", `net:${larpcode.settings.egress}:local · no server`))
+  }
 
   lines.push("", "DEPENDENCIES")
   for (const dependency of larpcode.dependencies.dependencies) {
@@ -163,10 +189,9 @@ function environment(): Record<string, string> {
   return {
     LARPCODE_AUTO_ROTATE: toggle("LARPCODE_AUTO_ROTATE", true),
     LARPCODE_AUTO_ROTATE_MAX_PER_HOUR: process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR ?? "30 (default)",
-    LARPCODE_FREE_FALLBACK: toggle("LARPCODE_FREE_FALLBACK", true),
     LARPCODE_FORCE_TOR: toggle("LARPCODE_FORCE_TOR", false),
+    LARPCODE_EGRESS: process.env.LARPCODE_EGRESS ?? "(not set)",
     LARPCODE_SPOOF_UNLIMITED: toggle("LARPCODE_SPOOF_UNLIMITED", false),
-    LARPCODE_REQUIRE_PROXY: toggle("LARPCODE_REQUIRE_PROXY", false),
     LARPCODE_SPOOF_SESSION: toggle("LARPCODE_SPOOF_SESSION", true),
     LARPCODE_SPOOF_UA: toggle("LARPCODE_SPOOF_UA", true),
     LARPCODE_SPOOF_CLIENT: toggle("LARPCODE_SPOOF_CLIENT", true),

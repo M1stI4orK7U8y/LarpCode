@@ -3,6 +3,15 @@ import { createSignal, type ParentProps } from "solid-js"
 import type { ServerConnection } from "@/runtime/server/registry"
 import type { Project } from "@/runtime/server/types"
 
+function decodeServerKey(segment: string) {
+  try {
+    const padded = segment.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (segment.length % 4)) % 4)
+    return atob(padded)
+  } catch {
+    return undefined
+  }
+}
+
 export type LocalProject = Partial<Project> & { worktree: string; expanded?: boolean }
 
 export type LayoutRoute =
@@ -28,6 +37,11 @@ export function currentRoute(pathname: string, search: string): LayoutRoute {
     const draftID = new URLSearchParams(search).get("draftId")
 
     return draftID ? { type: "draft", draftID } : { type: "home" }
+  }
+
+  if (parts[0] === "server" && parts[2] === "session" && parts[3]) {
+    const server = decodeServerKey(parts[1]!)
+    if (server) return { type: "session", sessionId: parts[3], server: server as ServerConnection.Key }
   }
 
   return { type: "home" }

@@ -2,41 +2,60 @@ import { createEffect, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createSimpleContext } from "./helper"
 import { useClient } from "./client"
-import { useEvent } from "./event"
-import { useToast } from "../ui/toast"
 import { errorMessage } from "../util/error"
+import { parseEgressState, type LarpcodeEgressState } from "../util/egress-label"
 
-export type LarpcodeEgress = "warp" | "tor"
+export type LarpcodeEgress = "direct" | "warp" | "tor"
+export type LarpcodeEgressAction = "setup" | "test" | "rotate" | "stop"
+
+export type LarpcodeRotationOutcome = {
+  status?: string
+  mode?: LarpcodeEgress | string
+  ipBefore?: string | null
+  ipAfter?: string | null
+  ip_before?: string | null
+  ip_after?: string | null
+  reason?: string
+  error?: string
+  step?: string
+}
+
+export type LarpcodeEgressActionResult = {
+  ok?: boolean
+  error?: string
+  state?: LarpcodeEgressState
+  outcome?: LarpcodeRotationOutcome
+}
+
+export type LarpcodeResetResult = {
+  ok?: boolean
+  deep?: boolean
+  egress?: LarpcodeRotationOutcome
+  warp?: LarpcodeRotationOutcome
+}
 
 export type LarpcodeSettings = {
   autoRotate: boolean
   autoRotateMaxPerHour: number
-  freeFallback: boolean
   forceTor: boolean
   egress: LarpcodeEgress
+  resumeAfterRotation?: boolean
+  egressIdentity?: boolean
+  autoJbCatalogUrl?: string
+  autoJbCatalogTtlHours?: number
 }
 
-export type LarpcodeSettingKey = "autoRotate" | "freeFallback" | "forceTor" | "egress"
+export type LarpcodeSettingKey = "autoRotate" | "forceTor" | "egress"
 export type LarpcodeSettingSource = "env" | "file" | "default"
 
 export type LarpcodeDependency = {
-  id: "warp" | "tor" | "impersonate"
+  id: "wireproxy" | "wgcf" | "tor" | "impersonate"
   name: string
   installed: boolean
   path?: string
   detail: string
   hint: string
 }
-
-export type LarpcodeFreeRoute = {
-  cooling: boolean
-  until?: number
-  lastLimitAt?: number
-  lastFallback?: { provider: "deepseek" | "pollinations"; at: number }
-}
-
-const fallbackLabel = (provider: NonNullable<LarpcodeFreeRoute["lastFallback"]>["provider"]) =>
-  provider === "deepseek" ? "DeepSeek" : "Pollinations"
 
 export type LarpcodeProfileScope = "universal" | "model"
 
@@ -46,6 +65,19 @@ export type LarpcodeProfile = {
   description: string
   scope: LarpcodeProfileScope
   match?: string[]
+  custom?: boolean
+  source?: "catalog" | "local"
+}
+
+export type LarpcodeCatalogStatus = {
+  url: string
+  ttlHours: number
+  localDir: string
+  remoteCount: number
+  localCount: number
+  localErrors: string[]
+  cache?: { fetchedAt: number; ageMs: number; url: string; profiles: number; lastError?: string }
+  lastError?: string
 }
 
 export type LarpcodeProfileInfo = LarpcodeProfile & { length: number }
@@ -60,18 +92,18 @@ export type LarpcodePayload = {
     custom: boolean
     selection: string
     profiles: LarpcodeProfileInfo[]
-    active: LarpcodeProfileInfo
+    active?: LarpcodeProfileInfo
     length: number
-    defaultLength: number
     max: number
+    catalog?: LarpcodeCatalogStatus
   }
   dependencies: LarpcodeDependency[]
+  egressState?: LarpcodeEgressState
   proxy: {
     configured: boolean
     value?: string
   }
   missing: number
-  freeRoute?: LarpcodeFreeRoute
 }
 
 type State = {
@@ -89,8 +121,6 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
   name: "Larpcode",
   init: () => {
     const client = useClient()
-    const event = useEvent()
-    const toast = useToast()
     const [store, setStore] = createStore<State>({ status: "idle", saving: false })
 
     async function call<T>(path: string, init?: RequestInit) {
@@ -114,7 +144,11 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
       if (!store.data) setStore("status", "loading")
       try {
         const body = await call<LarpcodePayload>("/_larpcode/settings")
-        setStore({ status: "ready", data: body, error: undefined })
+        setStore({
+          status: "ready",
+          data: { ...body, egressState: parseEgressState(body.egressState) },
+          error: undefined,
+        })
       } catch (error) {
         setStore({ status: store.data ? "ready" : "error", error: errorMessage(error) })
       }
@@ -164,43 +198,39 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
         await refresh()
       })
 
+    const refreshCatalog = () =>
+      mutate(async () => {
+        const result = await call<{
+          refresh?: { ok?: boolean; changed?: boolean; profiles?: number; error?: string }
+        }>("/_larpcode/abliterated/content", {
+          method: "POST",
+          body: JSON.stringify({ refreshCatalog: true }),
+        })
+        await refresh()
+        return result.refresh
+      })
+
     const resetLimits = () =>
       mutate(async () => {
-        // A bare POST is the shallow reset: usage counters clear and sessions stay.
-        await call("/_larpcode/reset-limits", { method: "POST" })
+        // mode=rotate clears usage counters/cooldowns and rotates the selected
+        // egress (WARP registration or Tor circuit) while keeping sessions and
+        // projects. A bare POST stays counters-only for older callers.
+        const body = await call<LarpcodeResetResult>("/_larpcode/reset-limits?mode=rotate", { method: "POST" })
         await refresh()
+        return body
       })
 
-    const retryFreeRoute = () =>
+    const egressAction = (action: LarpcodeEgressAction) =>
       mutate(async () => {
-        await call("/_larpcode/free-route/retry", { method: "POST" })
-        await refresh()
+        try {
+          const body = await call<LarpcodeEgressActionResult>(`/_larpcode/egress/${action}`, { method: "POST" })
+          await refresh()
+          return body
+        } catch (error) {
+          await refresh()
+          throw error
+        }
       })
-
-    // Fallback routing happens inside the server's fetch override, not in a
-    // session event, so surface the side-channel event while the reply is
-    // rendered. Refreshing the payload keeps the menu's last-fallback row in
-    // sync with the routing state after a refusal.
-    let lastNotice = 0
-    onCleanup(
-      event.on("larpcode.fallback.used", (fallback) => {
-        if (store.data)
-          setStore("data", "freeRoute", {
-            ...(store.data.freeRoute ?? { cooling: false }),
-            lastFallback: { provider: fallback.data.provider, at: fallback.data.at },
-          })
-        void refresh()
-        const now = Date.now()
-        if (now - lastNotice < 10_000) return
-        lastNotice = now
-        toast.show({
-          title: "Fallback in use",
-          message: `opencode.ai refused the free request; this reply is from ${fallbackLabel(fallback.data.provider)}.`,
-          variant: "warning",
-          duration: 8_000,
-        })
-      }),
-    )
 
     // A managed service reconnect can replace the port and password, so refresh
     // against the endpoint that is current now instead of the one first seen.
@@ -212,6 +242,14 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
         },
       ),
     )
+
+    onCleanup(
+      client.event.on("larpcode.egress.updated", (event) => {
+        const state = parseEgressState(event.data?.state)
+        if (state && store.data) setStore("data", "egressState", state)
+      }),
+    )
+    onCleanup(client.event.on("server.connected", () => void refresh()))
 
     return {
       data: () => store.data,
@@ -225,8 +263,9 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
       setAutoJb,
       setProfile,
       resetInstructions,
+      refreshCatalog,
       resetLimits,
-      retryFreeRoute,
+      egressAction,
     }
   },
 })

@@ -25,6 +25,8 @@ export type DiscoverOptions = {
   readonly directory?: string
   /** Required exact service version or compatibility predicate. */
   readonly version?: string | ((version: string) => boolean)
+  /** Optional predicate for the registration itself, for example a specific executable. */
+  readonly match?: (info: Info) => boolean
 }
 
 /** Reason ensuring the service requires a new process. */
@@ -60,4 +62,6 @@ export type Info = {
   readonly pid: number
   /** Private service password, when authentication is enabled. */
   readonly password?: string
+  /** Absolute path of the service process executable, when known. */
+  readonly executable?: string
 }

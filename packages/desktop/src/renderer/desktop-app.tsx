@@ -15,6 +15,7 @@ import {
   type LayoutRoute,
   type Platform,
 } from "@opencode/app/desktop"
+import { desktopBackground } from "@opencode/app/larpcode-themes"
 import { useTheme } from "@opencode/ui/theme/context"
 import type { BaseRouterProps } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, lazy, onCleanup, Show, Suspense, untrack } from "solid-js"
@@ -284,15 +285,13 @@ function DesktopEffects(props: { api: ElectronAPI }) {
   const theme = useTheme()
 
   createEffect(() => {
-    theme.themeId()
-    theme.mode()
-    // Any theme whose base resolves to transparent owns a per-pixel window.
-    // `useTheme()` is the vendor context, so the Clear kit's id carries its
-    // `larpcode-` prefix here.
-    const base = getComputedStyle(document.documentElement).getPropertyValue("--background-base").trim()
-    const background = theme.themeId() === "larpcode-clear" || !base || base === "transparent" ? "#00000000" : base
-
-    if (background) void props.api.setBackgroundColor(background)
+    const id = theme.themeId()
+    const mode = theme.mode()
+    // The window follows the resolved kit base. Wallpaper is painted inside
+    // the page under solid surfaces, so the window itself stays opaque.
+    // Electron's setBackgroundColor only accepts hex/rgb/hsl, so resolve the
+    // kit to its hex seed instead of passing the OKLCH CSS token.
+    void props.api.setBackgroundColor(desktopBackground(id, mode === "dark" ? "dark" : "light"))
   })
 
   return null

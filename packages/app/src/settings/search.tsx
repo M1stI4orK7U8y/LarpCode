@@ -180,24 +180,34 @@ export function SettingsSearch() {
           }
         }}
         field={(field) => (
-          <TextInput
-            {...field}
-            ref={input}
-            type="search"
-            value={search.query()}
-            leadingIcon={<Icon name="magnifying-glass" size="small" />}
-            placeholder={language.t("settings.search.placeholder")}
-            aria-label={language.t("settings.search.placeholder")}
-            data-overflow-start={state.overflow.start}
-            data-overflow-end={state.overflow.end}
-            showClearButton
-            clearIcon="circle-xmark"
-            onClearClick={clear}
-            onFocus={() => search.expand()}
-            onScroll={updateOverflow}
-            spellcheck={false}
-            autocomplete="off"
-          />
+          <div
+            class="settings-search-field"
+            onMouseDown={(event) => {
+              if (event.target instanceof Element && event.target.closest('[data-slot="text-input-v2-icon-button"]')) return
+              if (event.target === input) return
+              event.preventDefault()
+              input?.focus({ preventScroll: true })
+            }}
+          >
+            <TextInput
+              {...field}
+              ref={input}
+              type="search"
+              value={search.query()}
+              leadingIcon={<Icon name="magnifying-glass" size="small" />}
+              placeholder={language.t("settings.search.placeholder")}
+              aria-label={language.t("settings.search.placeholder")}
+              data-overflow-start={state.overflow.start}
+              data-overflow-end={state.overflow.end}
+              showClearButton
+              clearIcon="circle-xmark"
+              onClearClick={clear}
+              onFocus={() => search.expand()}
+              onScroll={updateOverflow}
+              spellcheck={false}
+              autocomplete="off"
+            />
+          </div>
         )}
       >
         {(item, row) => (

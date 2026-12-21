@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { latestModels, uniqueModels } from "./models"
+import { isFreeModel, latestModels, uniqueModels } from "./models"
 
 const model = (provider: string, id: string, release_date: string, family?: string) => ({
   id,
@@ -37,6 +37,14 @@ test("groups free models apart from their paid twin", () => {
     { providerID: "opencode", modelID: "x-free" },
     { providerID: "opencode", modelID: "x" },
   ])
+})
+
+test("isFreeModel includes the LarpCode provider but not paid or third-party models", () => {
+  expect(isFreeModel({ provider: { id: "larpcode" }, cost: { input: 0 } })).toBe(true)
+  expect(isFreeModel({ provider: { id: "larpcode" } })).toBe(true)
+  expect(isFreeModel({ provider: { id: "larpcode" }, cost: { input: 1 } })).toBe(false)
+  expect(isFreeModel({ provider: { id: "opencode" }, cost: { input: 0 } })).toBe(true)
+  expect(isFreeModel({ provider: { id: "openai" }, cost: { input: 0 } })).toBe(false)
 })
 
 test("uniqueModels keeps the first of each model in order", () => {

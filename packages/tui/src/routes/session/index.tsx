@@ -66,7 +66,13 @@ import { statusLabel } from "../../component/dialog-workspace-file-changes"
 import { DialogMessage } from "./dialog-message"
 import { DialogFork } from "./dialog-fork"
 import { DialogTimeline } from "./dialog-timeline"
-import { UsageLimitNotice, useLimitNotice, useUsageAlerts } from "../../component/usage"
+import {
+  isUsageLimitError,
+  UsageLimitNotice,
+  useLimitNotice,
+  useUsageAlerts,
+  useUsageNoticeFresh,
+} from "../../component/usage"
 import { Composer } from "./composer"
 import { filetype } from "../../util/filetype"
 import parsers from "../../parsers-config"
@@ -1933,11 +1939,16 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   const tokensPerSecond = createMemo(() => SessionTurn.tokensPerSecond(messages(), props.message, turn()))
   const timeToFirstToken = createMemo(() => SessionTurn.timeToFirstToken(messages(), props.message, turn()))
   const interrupted = createMemo(() => props.message.error?.message === "Step interrupted")
-  const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit")
+  const noticeFresh = useUsageNoticeFresh(() => props.message)
+  const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit" && noticeFresh())
   const limitNotice = useLimitNotice(() => props.message)
+  const staleLimit = createMemo(() => {
+    const error = props.message.error
+    return Boolean(error && isUsageLimitError(error.type) && !noticeFresh())
+  })
   return (
     <>
-      <Show when={props.message.error && !interrupted() && !props.message.retry}>
+      <Show when={props.message.error && !interrupted() && !props.message.retry && !staleLimit()}>
         <Switch
           fallback={
             <box paddingLeft={3}>
@@ -2442,7 +2453,7 @@ function FreeLimitNotice(props: { message: Pick<SessionMessageAssistant, "error"
     <box paddingLeft={3} flexDirection="column">
       <text fg={theme.text.muted}>
         opencode.ai's shared free pool is refusing requests{reset() ? ` until ${reset()}` : ""}. This is not your local
-        usage. Enable Free fallback in LarpCode settings, or press Enter to retry.
+        usage. Retry or switch models.
       </text>
       <text fg={theme.text.muted}>
         Switch model → <span style={{ fg: theme.text.base }}>/models</span>

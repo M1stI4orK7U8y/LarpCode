@@ -598,6 +598,10 @@ export const make = Effect.fn("PluginHost.make")(function* (plugin: Pick<Interfa
           yield* sessions.setMetadata({ sessionID: input.sessionID, metadata: input.metadata })
         if (input.permissions !== undefined)
           yield* sessions.setPermissions({ sessionID: input.sessionID, permissions: input.permissions })
+        if (input.archived !== undefined) {
+          if (input.archived) yield* sessions.archive(input.sessionID)
+          else yield* sessions.unarchive(input.sessionID)
+        }
       }),
       move: sessions.move,
       synthetic: sessions.synthetic,

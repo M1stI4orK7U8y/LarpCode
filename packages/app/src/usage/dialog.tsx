@@ -17,11 +17,10 @@ import {
   Switch,
   untrack,
 } from "solid-js"
-import { createStore } from "solid-js/store"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useData, useServer } from "@/runtime/server/current"
-import { authTokenFromCredentials } from "@/runtime/server/api"
+import { requestResetLimits } from "@/larpcode-reset-request"
 import { useUsageFormat } from "./format"
 import {
   type BudgetLabel,
@@ -40,6 +39,13 @@ import {
   type UsageDialogEffect,
   type UsageDialogEvent,
 } from "./machine"
+import {
+  selectUsageResetView,
+  startUsageReset,
+  transitionUsageReset,
+  type UsageResetEffect,
+  type UsageResetEvent,
+} from "./reset-machine"
 import "./dialog.css"
 
 /** The Usage dialog: the location's OpenCode Go allowance and Console budgets, refreshed when it opens. */
@@ -130,7 +136,7 @@ export function DialogUsage(props: {
     <Show
       when={ready()}
       fallback={
-        <UsageFrame>
+        <UsageFrame location={props.location}>
           <div class="flex min-h-[120px] items-center justify-center px-4 pb-4">
             <Switch>
               <Match when={view().status === "loading"}>
@@ -162,6 +168,7 @@ export function DialogUsage(props: {
       {(info) => (
         <UsageDialogContent
           info={info()}
+          location={props.location}
           model={props.model}
           credits={props.credits}
           onSwitchModel={props.onSwitchModel}
@@ -174,6 +181,8 @@ export function DialogUsage(props: {
 /** The dialog for usage limits already loaded. */
 export function UsageDialogContent(props: {
   info: UsageLimitsInfo
+  /** The workspace whose cached limits and sessions a successful reset refreshes. */
+  location?: LocationRef
   model?: CurrentModel
   credits?: boolean
   onSwitchModel?: () => void
@@ -324,6 +333,7 @@ export function UsageDialogContent(props: {
 
   return (
     <UsageFrame
+      location={props.location}
       footer={
         <>
           <span class="flex h-7 min-w-0 flex-1 items-center">
@@ -444,64 +454,83 @@ export function UsageDialogContent(props: {
   )
 }
 
-function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
+function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element; location?: LocationRef }) {
   const language = useLanguage()
   const server = useServer()
-  const [resetState, setResetState] = createStore({ running: false, done: false, failed: false })
-  const resetLimits = async () => {
-    setResetState({ running: true, done: false, failed: false })
-    try {
-      // A plugin-contributed server re-resolves its endpoint through the
-      // plugin and carries no http base here, so there is no loopback reset
-      // endpoint to call.
-      const conn = server.conn
-      if (!("http" in conn) || !conn.http?.url) return
-      // mode=fresh runs the full reset in-process: snapshot, local table
-      // wipe, fingerprint rotation and egress rotation. Without the mode
-      // param the handler only zeroes DB counters locally.
-      const url = new URL("/_larpcode/reset-limits?mode=fresh", conn.http.url)
-      const headers: Record<string, string> = { "content-type": "application/json" }
-      if (conn.http.password)
-        headers.authorization = `Basic ${authTokenFromCredentials({ password: conn.http.password })}`
-      // No `credentials: "include"`: Electron's main process injects the
-      // sidecar Authorization header for every renderer→loopback request
-      // (see packages/desktop/src/main/windows/security.ts), and adding
-      // credentials here forces a CORS preflight the server does not allow.
-      const response = await fetch(url, { method: "POST", headers })
-      if (!response.ok) {
-        // Surface the backend-supplied error so the user sees the real
-        // reason instead of a generic "Reset failed, retry".
-        let msg = `HTTP ${response.status}`
-        try {
-          const body = (await response.json()) as { error?: string }
-          if (body?.error) msg = body.error
-        } catch {}
-        throw new Error(msg)
-      }
-      setResetState({ running: false, done: true, failed: false })
-      // The launcher tears this process down within a second or two; the
-      // reload is a safety net if the spawn fails silently so the renderer
-      // still re-fetches the zeroed state instead of sitting on stale data.
-      setTimeout(() => {
-        if (typeof window !== "undefined") window.location.reload()
-      }, 1500)
-    } catch {
-      setResetState({ running: false, done: false, failed: true })
-      // Clear the "failed" state after a short dwell so the Reset limits
-      // button goes back to its default label and a retry is one click
-      // away. Previously it stuck on "Reset failed, retry" forever until
-      // the dialog was closed and reopened.
-      setTimeout(() => setResetState({ running: false, done: false, failed: false }), 6000)
-    }
+  const data = useData()
+  const [resetState, setResetState] = createSignal(startUsageReset().state)
+  const resetView = createMemo(() => selectUsageResetView(resetState()))
+  let resetTimer: ReturnType<typeof setTimeout> | undefined
+
+  const dispatchReset = (event: UsageResetEvent) => {
+    const previous = untrack(resetState)
+    const next = transitionUsageReset(previous, event)
+
+    if (next.state !== previous) setResetState(next.state)
+    next.effects.forEach(runReset)
   }
-  const resetLabel = () =>
-    resetState.running
-      ? "Resetting…"
-      : resetState.done
-        ? "Reset ✓"
-        : resetState.failed
-          ? "Reset failed, retry"
-          : "Reset limits"
+
+  const runReset = (effect: UsageResetEffect) => {
+    if (effect.type === "failure.timer.stop") {
+      clearTimeout(resetTimer)
+      resetTimer = undefined
+      return
+    }
+
+    if (effect.type === "failure.timer.start") {
+      clearTimeout(resetTimer)
+      resetTimer = setTimeout(
+        () => dispatchReset({ type: "failure.dwelled", attempt: effect.attempt }),
+        effect.timeoutMs,
+      )
+      return
+    }
+
+    if (effect.type === "refresh") {
+      const location = untrack(() => props.location)
+      if (location) {
+        data.location.usage.invalidate(location)
+        void data.location.usage.sync(location).catch(() => undefined)
+      }
+      for (const session of data.session.list()) {
+        data.session.invalidate(session.id)
+        void data.session.sync(session.id).catch(() => undefined)
+      }
+      return
+    }
+
+    // A plugin-contributed server re-resolves its endpoint through the
+    // plugin and carries no http base here, so there is no loopback reset
+    // endpoint to call.
+    const conn = server.conn
+    if (!("http" in conn) || !conn.http?.url) {
+      dispatchReset({ type: "reset.failed", attempt: effect.attempt })
+      return
+    }
+    // No `credentials: "include"`: Electron's main process injects the
+    // sidecar Authorization header for every renderer→loopback request
+    // (see packages/desktop/src/main/windows/security.ts), and adding
+    // credentials here forces a CORS preflight the server does not allow.
+    // requestResetLimits adds the explicit Basic header for other runtimes.
+    const url = conn.http.url
+    const password = conn.http.password
+    requestResetLimits(url, password).then(
+      () => dispatchReset({ type: "reset.succeeded", attempt: effect.attempt }),
+      () => dispatchReset({ type: "reset.failed", attempt: effect.attempt }),
+    )
+  }
+
+  const resetLimits = () => {
+    const conn = server.conn
+    const supported = "http" in conn && Boolean(conn.http?.url)
+    dispatchReset({ type: "reset.requested", supported })
+  }
+
+  onCleanup(() => {
+    dispatchReset({ type: "disposed" })
+    clearTimeout(resetTimer)
+    resetTimer = undefined
+  })
 
   return (
     <Dialog fit containerClass="w-[min(calc(100vw-32px),512px)]!">
@@ -518,10 +547,10 @@ function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
             variant="ghost"
             class="text-v2-text-text-muted!"
             onClick={resetLimits}
-            disabled={resetState.running}
-            title="Zero local token/cost counters (does not affect openai Console budgets)"
+            disabled={resetView().disabled}
+            title={language.t("usage.reset.tooltip")}
           >
-            {resetLabel()}
+            {language.t(resetView().labelKey)}
           </Button>
         </DialogFooter>
       </div>

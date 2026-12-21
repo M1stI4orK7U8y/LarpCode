@@ -2,6 +2,7 @@
 import { $ } from "bun"
 import { cp, mkdir, readdir, rm } from "node:fs/promises"
 import path from "node:path"
+import { Script } from "@opencode/script"
 import { getConfig } from "../electron-builder.config"
 import { getCurrentCli, resolveChannel } from "./utils"
 
@@ -9,6 +10,8 @@ import { getCurrentCli, resolveChannel } from "./utils"
 // macOS: the .app as a tarball. Windows: the unpacked app in app/, or with OPENCODE_DESKTOP_APP, the NSIS
 // installer around that (signed) app. Linux: AppImage, deb and rpm. The release workflow signs afterwards.
 const dir = path.resolve(import.meta.dir, "..")
+
+process.env.OPENCODE_VERSION ??= Script.version
 
 const out = path.resolve(dir, "../../dist/desktop")
 

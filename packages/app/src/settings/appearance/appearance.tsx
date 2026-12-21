@@ -88,7 +88,13 @@ const WallpaperSetting: Component = () => {
     setError(undefined)
     const failure = await saveWallpaper(file)
     if (failure) {
-      setError(failure)
+      setError(
+        failure.code === "type"
+          ? language.t("shell.wallpaper.error.type")
+          : failure.code === "size"
+            ? language.t("shell.wallpaper.error.size")
+            : language.t("shell.wallpaper.error.save", { error: failure.detail }),
+      )
       setBusy(false)
       return
     }
@@ -109,7 +115,7 @@ const WallpaperSetting: Component = () => {
   return (
     <SettingsRow
       title={language.t("settings.appearance.row.wallpaper.title")}
-      description={language.t("settings.appearance.row.wallpaper.description")}
+      description={language.t("shell.wallpaper.description")}
     >
       <div class="flex flex-col items-end gap-1">
         <div class="flex items-center gap-2">
@@ -132,7 +138,7 @@ const WallpaperSetting: Component = () => {
           </Button>
           <Show when={present()}>
             <Button size="normal" variant="ghost-muted" disabled={busy()} onClick={() => void remove()}>
-              {language.t("settings.appearance.row.wallpaper.remove")}
+              {language.t("shell.wallpaper.clear")}
             </Button>
           </Show>
         </div>

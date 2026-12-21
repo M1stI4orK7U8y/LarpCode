@@ -8,7 +8,7 @@ export const LODGER_POP = 26
 const LODGER_TAP = 4
 
 /**
- * The new session wordmark and the lodger that lives in its final "e". `board` is the static pin board (the
+ * The new session wordmark and the lodger that lives in its "O" counter. `board` is the static pin board (the
  * `pins` story) with no lodger. Pulling the lodger out (`drag`) either snaps it back (`snap`) or pops the pin board
  * out (`show`); from its perch (`idle`) it can be carried (`carry`) back into the hole (`pack`), dropped on the
  * composer to play Brick Breaker (`game`), or let go to hop home (`hop`, `return`).
@@ -39,7 +39,7 @@ export type WordmarkEvent =
   | { readonly type: "board.mounted"; readonly board: PinBoardHandle }
   | { readonly type: "grab" }
   | { readonly type: "drag.slip"; readonly reducedMotion: boolean }
-  /** `nearHole`: the lodger, its drop point or the pointer is within the "e" hole's pull. */
+  /** `nearHole`: the lodger, its drop point or the pointer is within the "O" counter's pull. */
   | {
       readonly type: "release"
       readonly distance: number
@@ -137,7 +137,7 @@ export function selectWordmarkLodger(state: WordmarkState) {
   return state.status !== "board"
 }
 
-/** The pin board is mounted from the moment the lodger pops it out until the last pin slots back into the "e". */
+/** The pin board is mounted from the moment the lodger pops it out until the last pin slots back into the "O". */
 export function selectPinBoard(state: WordmarkState, logo: HTMLDivElement | undefined) {
   if (!logo || state.status === "hidden" || state.status === "drag" || state.status === "snap") return
 
@@ -162,7 +162,7 @@ export function selectWordmarkFlatVisible(state: WordmarkState) {
   return state.status === "hidden" || state.status === "drag" || state.status === "snap" || state.status === "pack"
 }
 
-/** Where the lodger can be grabbed: in the "e" counter, on its perch beside the board, or nowhere. */
+/** Where the lodger can be grabbed: in the "O" counter, on its perch beside the board, or nowhere. */
 export function selectWordmarkGrip(state: WordmarkState) {
   if (state.status === "hidden" || state.status === "drag" || state.status === "snap") return "hidden"
 

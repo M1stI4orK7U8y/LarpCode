@@ -208,6 +208,35 @@ export function DialogUsageModel(props: { model: ModelInfo }) {
 
 // Each warning shows once per model while OpenCode runs, however many sessions use the model.
 const warned = new Set<string>()
+const [usageResetTick, setUsageResetTick] = createSignal(0)
+let usageResetAt = 0
+const LIMIT_NOTICE_TYPES = new Set([
+  "provider.free-limit",
+  "provider.go-limit",
+  "provider.model-budget-limit",
+  "provider.budget-limit",
+])
+
+/** Whether an error renders one of the usage-limit notices above. */
+export function isUsageLimitError(type: string | undefined): boolean {
+  return type !== undefined && LIMIT_NOTICE_TYPES.has(type)
+}
+
+/** Re-arms usage warnings and hides usage-limit notices already shown before a successful reset. */
+export function clearUsageAlertState(): void {
+  warned.clear()
+  usageResetAt = Date.now()
+  setUsageResetTick((value) => value + 1)
+}
+
+/** Reactive freshness for notices attached to a message: a reset hides notices already shown. */
+export function useUsageNoticeFresh(message: () => Pick<SessionMessageAssistant, "time">) {
+  return createMemo(() => {
+    usageResetTick()
+    const time = message().time
+    return (time.completed ?? time.created) > usageResetAt
+  })
+}
 
 /** Reloads limits as the session's turns end, and warns once as the selected model runs low and once at its limit. */
 export function useUsageAlerts(sessionID: () => string) {
@@ -255,10 +284,12 @@ export function useUsageAlerts(sessionID: () => string) {
 export function useLimitNotice(message: () => SessionMessageAssistant) {
   const limits = useUsageLimits()
   const shortcut = Keymap.useShortcut("model.list")
+  const fresh = useUsageNoticeFresh(message)
   return createMemo(() => {
     const value = message()
     const error = value.error
     if (!error) return
+    if (isUsageLimitError(error.type) && !fresh()) return
     const reset = refusalReset(error) ?? retryReset(error, value.time.completed ?? value.time.created)
     const resets = reset === undefined ? "" : `Resets ${formatReset(reset)}. `
     const name =

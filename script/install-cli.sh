@@ -5,7 +5,7 @@
 #   curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh
 #
 # Install a specific release:
-#   curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.0.2
+#   curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.1.0
 #
 # Install a local build:
 #   ./install-cli.sh --binary ./packages/cli/dist/cli-linux-x64/bin/opencode

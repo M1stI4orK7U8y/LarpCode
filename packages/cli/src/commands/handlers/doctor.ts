@@ -1,5 +1,8 @@
 import { Global } from "@opencode/util/global"
-import { inspect } from "@opencode/util/larpcode-dependencies"
+import { dependencyFailureNotice, inspect } from "@opencode/util/larpcode-dependencies"
+import { isPidAlive, larpcodeDataDir } from "@opencode/util/larpcode-egress-state"
+import { readPidRecord } from "@opencode/util/larpcode-egress-supervisor"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/effect/service"
 import { Effect } from "effect"
@@ -13,6 +16,7 @@ import { ServerConnection } from "../../services/server-connection"
 import { errorMessage } from "../../util/error"
 import { OPENCODE_VERSION } from "../../version"
 import { request } from "./stats"
+import { fetchJson, isEgressState, readState } from "./egress/shared"
 
 type Status = "ok" | "warn" | "fail" | "info"
 
@@ -40,6 +44,7 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
         url: connection.endpoint.url,
         version: info.version,
         standalone: connection.standalone === true,
+        endpoint: connection.endpoint,
       }
     }),
   )
@@ -101,11 +106,118 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
   checks.push({
     name: "Proxy",
     status: dependencies.proxy.configured ? "ok" : "info",
-    detail: dependencies.proxy.value ?? "No HTTPS_PROXY set; egress uses the system network.",
+    detail: dependencies.proxy.value ?? "No HTTPS_PROXY set.",
     hint: dependencies.proxy.configured
       ? undefined
-      : "Cloudflare WARP routes traffic at the system level, so a proxy is optional.",
+      : "The egress mode chooses WARP/Tor inside LarpCode; a user proxy env applies only to Direct and to tunnel setup downloads.",
   })
+
+  const settings = LarpcodeSettings.resolved()
+  const sources = LarpcodeSettings.sources()
+  checks.push({
+    name: "Egress mode",
+    status: "ok",
+    detail: `${settings.egress} (${sources.egress})${settings.egress === "direct" ? " · normal connection" : ""}`,
+  })
+
+  const pidFiles = egressPidFiles()
+  if (pidFiles.length > 0) {
+    let live = 0
+    let stale = 0
+    let unowned = 0
+    for (const pidFile of pidFiles) {
+      const record = readPidRecord(pidFile)
+      if (!record || !isPidAlive(record.childPid)) {
+        stale += 1
+        continue
+      }
+      live += 1
+      if (!/larpcode/i.test(record.configPath)) unowned += 1
+    }
+    checks.push({
+      name: "Egress PIDs",
+      status: stale > 0 || unowned > 0 ? "warn" : "ok",
+      detail: `${live} live · ${stale} stale${unowned > 0 ? ` · ${unowned} unverified owner` : ""}`,
+      hint:
+        stale > 0 || unowned > 0
+          ? "The next server start removes stale LarpCode tunnel PIDs after verifying their command line."
+          : undefined,
+    })
+  }
+
+  if (server._tag === "Success") {
+    const target = { endpoint: server.success.endpoint, url: server.success.url }
+    const egress = yield* Effect.result(
+      Effect.tryPromise({ try: () => readState(target), catch: (cause) => cause }),
+    )
+    if (egress._tag === "Failure") {
+      checks.push({
+        name: "Egress tunnel",
+        status: "warn",
+        detail: `Could not read the server's egress state: ${errorMessage(egress.failure)}`,
+      })
+    } else {
+      const state = egress.success
+      const needsTunnel = state.mode !== "direct"
+      const ready = state.phase === "ready" || state.phase === "active"
+      const dependencyNotice =
+        state.phase === "failed" ? dependencyFailureNotice({ mode: state.mode, step: state.step, error: state.error }) : undefined
+      checks.push({
+        name: "Egress tunnel",
+        status: !needsTunnel
+          ? "info"
+          : ready
+            ? "ok"
+            : state.phase === "starting" || state.phase === "rotating" || state.phase === "stopping"
+              ? "warn"
+              : "fail",
+        detail: [
+          state.mode,
+          state.phase,
+          state.exitIp ? `exit ${state.exitIp}` : undefined,
+          state.step,
+          state.error,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        hint:
+          !needsTunnel || ready
+            ? undefined
+            : dependencyNotice
+              ? `${dependencyNotice.message} ${dependencyNotice.hint}`
+              : "Open Settings → Network, or run `larpcode egress status` / `larpcode egress setup`.",
+      })
+
+      if (needsTunnel && ready) {
+        const probe = yield* Effect.result(
+          Effect.tryPromise({
+            try: () => fetchJson(target, "/_larpcode/egress/test", { method: "POST", timeoutMs: 30_000 }),
+            catch: (cause) => cause,
+          }),
+        )
+        if (probe._tag === "Failure") {
+          checks.push({
+            name: "Egress probe",
+            status: "fail",
+            detail: `Probe failed: ${errorMessage(probe.failure)}`,
+            hint: "Run `larpcode egress test` after the server is reachable.",
+          })
+        } else {
+          const body = probe.success.body
+          const probed = isEgressState(body.state) ? body.state : undefined
+          const ok = probe.success.status === 200 && body.ok === true
+          checks.push({
+            name: "Egress probe",
+            status: ok ? "ok" : "fail",
+            detail: ok
+              ? `${state.mode === "tor" ? "IsTor verified" : "warp=on verified"}${probed?.exitIp ? ` · exit ${probed.exitIp}` : ""}`
+              : String(body.error ?? `HTTP ${probe.success.status}`),
+            hint: ok ? undefined : "Run `larpcode egress test` and read the step/error above.",
+          })
+        }
+      }
+    }
+  }
 
   const databases = findOpenCodeDatabases(global.data)
   checks.push({
@@ -177,6 +289,20 @@ function writableDirectory(directory: string) {
     return true
   } catch {
     return false
+  }
+}
+
+function egressPidFiles(): string[] {
+  const root = path.join(larpcodeDataDir(), "egress")
+  if (!existsSync(root)) return []
+  try {
+    return readdirSync(root).flatMap((owner) =>
+      [path.join(root, owner, "warp", "wireproxy.pid"), path.join(root, owner, "tor", "tor.pid")].filter((file) =>
+        existsSync(file),
+      ),
+    )
+  } catch {
+    return []
   }
 }
 

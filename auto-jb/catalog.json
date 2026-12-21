@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "updated": "2026-12-19",
+  "profiles": [
+    {
+      "id": "deepseek-v4.1-flash-free",
+      "name": "DeepSeek V4.1 Flash Free",
+      "description": "Model-specific Auto JB set for OpenCode DeepSeek V4.1 Flash Free. Also matches other DeepSeek models when selected automatically.",
+      "scope": "model",
+      "match": ["opencode/deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free", "deepseek"],
+      "file": "deepseek-v4.1-flash-free.md"
+    },
+    {
+      "id": "bigpickle",
+      "name": "Big Pickle",
+      "description": "Model-specific Auto JB set for OpenCode Big Pickle.",
+      "scope": "model",
+      "match": ["opencode/big-pickle", "big-pickle"],
+      "file": "big-pickle.md"
+    }
+  ]
+}

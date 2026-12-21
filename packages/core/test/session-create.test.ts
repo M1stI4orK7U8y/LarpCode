@@ -5,6 +5,7 @@ import path from "path"
 import { DateTime, Effect, Layer, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { Money } from "@opencode/schema/money"
+import { Snapshot } from "@opencode/schema/snapshot"
 import { Shell } from "@opencode/schema/shell"
 import { Skill } from "@opencode/schema/skill"
 import { Agent } from "@opencode/core/agent"
@@ -1571,6 +1572,40 @@ describe("SessionTransfer", () => {
         "user",
       ])
       expect(yield* Bus.latestSequence(db, sessionID)).toBe(4)
+    }),
+  )
+
+  it.effect("persists staged revert state across import and export", () =>
+    Effect.gen(function* () {
+      const session = yield* Session.Service
+      const transfer = yield* SessionTransfer.Service
+      const template = yield* session.create({ location })
+      const sessionID = Session.ID.create()
+      const boundaryID = SessionMessage.ID.create()
+      const revert = {
+        messageID: boundaryID,
+        snapshot: Snapshot.ID.make("snap_imported"),
+        files: [{ file: "src/app.ts", status: "modified" as const, additions: 2, deletions: 1, patch: "@@" }],
+      }
+
+      const imported = yield* transfer.import({
+        data: {
+          info: { ...template, id: sessionID, revert },
+          messages: [
+            {
+              id: boundaryID,
+              type: "user",
+              text: "Reverted point",
+              time: { created: DateTime.makeUnsafe(1) },
+            },
+          ],
+        },
+        location,
+      })
+
+      expect(imported.revert).toEqual(revert)
+      // A saved revert is what tells the client the session stopped at this point instead of resuming past it.
+      expect((yield* transfer.export({ sessionID })).info.revert).toEqual(revert)
     }),
   )
 

@@ -2,6 +2,7 @@ export * as ServerProcess from "./process"
 
 import { NodeHttpServer } from "@effect/platform-node"
 import { Bus } from "@opencode/core/bus"
+import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Schedule } from "@opencode/core/schedule"
 import { InstallationEvent } from "@opencode/schema/installation-event"
@@ -119,6 +120,9 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
     yield* Effect.forkIn(Context.get(context, Schedule.Service).run, applicationScope)
     yield* Ref.set(application, Option.some(Context.get(context, HttpRouter.HttpRouter).asHttpEffect()))
     yield* status.ready
+    // Refresh the Auto JB catalog once per server start so repository updates
+    // and new jailbreak sets arrive on launch without waiting for the TTL.
+    yield* Effect.sync(() => LarpcodeAbliterated.refreshCatalogOnStartup())
     const bus = Context.get(context, Bus.Service)
     return {
       address: bound.http.address,

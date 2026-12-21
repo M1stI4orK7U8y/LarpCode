@@ -1,6 +1,6 @@
 import "@/index.css"
+import "@/larpcode-brand.css"
 import "@/larpcode-studio.css"
-import { LarpcodeToolbar } from "@/larpcode-toolbar"
 import { LarpcodeThemeProvider } from "@/larpcode-theme-provider"
 import { VoiceProvider } from "@/voice/context"
 import { VoiceOverlay } from "@/voice/composer"
@@ -24,11 +24,6 @@ import { TabsProvider } from "@/shell/tabs/tabs"
 import { ErrorPage } from "@/shell/errors/error"
 import { AppRoutes, File, preloadRoute } from "@/shell/routes/routes"
 import { PluginRoot } from "@/runtime/plugin/root"
-import { LarpcodeResetFab, LarpcodeWebsiteFab } from "@/larpcode-reset-fab"
-import { LarpcodeFreeRoutePill } from "@/larpcode-free-route"
-import { LarpcodeUpdateFab } from "@/larpcode-update-fab"
-import { LarpcodeVersionBadge } from "@/larpcode-version-badge"
-import { LarpcodeThemeFab } from "@/larpcode-theme-fab"
 
 export { preloadRoute }
 
@@ -113,14 +108,6 @@ export function AppInterface(props: {
               {props.children}
               {rootProps.children}
               <VoiceOverlay />
-              <LarpcodeToolbar>
-                <LarpcodeResetFab />
-                <LarpcodeFreeRoutePill />
-                <LarpcodeWebsiteFab />
-                <LarpcodeThemeFab />
-                <LarpcodeUpdateFab />
-              </LarpcodeToolbar>
-              <LarpcodeVersionBadge />
             </VoiceProvider>
           </CommandProvider>
         </ProjectIconsProvider>

@@ -388,6 +388,35 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         ),
       },
     }),
+    Spec.make("backup", {
+      description: "Export or restore an encrypted LarpCode backup",
+      globalFlags: ServerFlags,
+      commands: [
+        Spec.make("export", {
+          description: "Write an encrypted backup of LarpCode settings, Auto JB sets, and local drop-ins",
+          params: {
+            file: Argument.String("file").pipe(
+              Argument.withDescription("Output file path (defaults to larpcode-backup-<date>.lcbak)"),
+              Argument.optional,
+            ),
+            passphrase: Flag.String("passphrase").pipe(
+              Flag.withDescription("Backup passphrase, at least 8 characters (or LARPCODE_BACKUP_PASSPHRASE)"),
+              Flag.optional,
+            ),
+          },
+        }),
+        Spec.make("restore", {
+          description: "Restore LarpCode settings, Auto JB sets, and local drop-ins from a backup",
+          params: {
+            file: Argument.String("file").pipe(Argument.withDescription("Backup file to restore")),
+            passphrase: Flag.String("passphrase").pipe(
+              Flag.withDescription("Backup passphrase (or LARPCODE_BACKUP_PASSPHRASE)"),
+              Flag.optional,
+            ),
+          },
+        }),
+      ],
+    }),
     Spec.make("settings", {
       description: "Show resolved settings, paths, and environment",
       globalFlags: ServerFlags,
@@ -405,6 +434,41 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       params: {
         json: Flag.Boolean("json").pipe(Flag.withDescription("Output diagnostics as JSON"), Flag.withDefault(false)),
       },
+    }),
+    Spec.make("egress", {
+      description: "Inspect and control the app-scoped network tunnel",
+      globalFlags: ServerFlags,
+      commands: [
+        Spec.make("status", {
+          description: "Show the selected mode, tunnel state, exit IP, and dependencies",
+          params: {
+            json: Flag.Boolean("json").pipe(
+              Flag.withDescription("Output egress state as JSON"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+        Spec.make("mode", {
+          description: "Choose Direct, Cloudflare WARP, or Tor",
+          params: {
+            mode: Argument.Literals("mode", ["direct", "warp", "tor"]).pipe(
+              Argument.withDescription("Egress mode: direct, warp, or tor"),
+            ),
+          },
+        }),
+        Spec.make("setup", {
+          description: "Install missing dependencies and start the selected tunnel",
+        }),
+        Spec.make("test", {
+          description: "Probe the selected tunnel and report its exit IP",
+        }),
+        Spec.make("rotate", {
+          description: "Rotate the selected tunnel's exit identity",
+        }),
+        Spec.make("stop", {
+          description: "Stop the tunnel; the selected mode stays saved",
+        }),
+      ],
     }),
     Spec.make("mini", {
       description: "Start the minimal interactive interface",
