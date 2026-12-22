@@ -8,6 +8,7 @@ import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { isExactRootFallback } from "@opencode/util/session-title-fallback"
+import { TextBoundary } from "@opencode/util/text-boundary"
 import { llmClient } from "../effect/app-node-platform.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
@@ -29,12 +30,17 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionTitle") {}
 
-const truncate = (value: string) => (value.length <= MAX_LENGTH ? value : `${value.slice(0, MAX_LENGTH - 3)}...`)
+const truncate = (value: string) =>
+  value.length <= MAX_LENGTH ? value : `${TextBoundary.head(value, MAX_LENGTH - 3)}...`
 // Framing the input as text to name keeps models from answering or carrying out the request instead.
-const messagePrompt = (text: string) =>
-  `Here is the first message of the conversation:\n\n<message>\n${text}\n</message>\n\nReply with only the title.`
-const conversationPrompt = (text: string) =>
-  `Here is the conversation so far:\n\n<conversation>\n${text}\n</conversation>\n\nReply with only the title.`
+const messagePrompt = (text: string, currentTitle?: string) =>
+  `Here is the first message of the conversation:\n\n<message>\n${text}\n</message>\n\n${
+    currentTitle
+      ? `Current title: ${truncate(currentTitle)}\nReply with only a different title.`
+      : "Reply with only the title."
+  }`
+const conversationPrompt = (text: string, currentTitle: string) =>
+  `Here is the conversation so far:\n\n<conversation>\n${text}\n</conversation>\n\nCurrent title: ${truncate(currentTitle)}\nReply with only a different title.`
 export const isUntitled = (session: SessionSchema.Info) =>
   isExactRootFallback({
     title: session.title,
@@ -49,6 +55,17 @@ export const layer = Layer.effect(
     const context = yield* SessionContext.Service
     const store = yield* SessionStore.Service
     const db = (yield* Database.Service).db
+    // Generations in flight per session; a rename committed meanwhile marks them stale, even when it keeps the same text.
+    const inFlight = new Map<SessionSchema.ID, Set<{ renamed: boolean }>>()
+    // Location layers are rebuilt; remove the projector with this layer so it does not outlive it.
+    const unproject = yield* bus.project(SessionEvent.Renamed, (event) =>
+      Effect.sync(() =>
+        inFlight.get(event.data.sessionID)?.forEach((watch) => {
+          watch.renamed = true
+        }),
+      ),
+    )
+    yield* Effect.addFinalizer(() => unproject)
 
     const attempt = Effect.fn("SessionTitle.attempt")(function* (input: {
       readonly session: SessionSchema.Info
@@ -112,14 +129,28 @@ export const layer = Layer.effect(
     })
 
     const generate = Effect.fn("SessionTitle.generate")(function* (sessionID: SessionSchema.ID) {
+      const watch = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const watch = { renamed: false }
+          inFlight.set(sessionID, (inFlight.get(sessionID) ?? new Set()).add(watch))
+          return watch
+        }),
+        (watch) =>
+          Effect.sync(() => {
+            const watches = inFlight.get(sessionID)
+            watches?.delete(watch)
+            if (watches?.size === 0) inFlight.delete(sessionID)
+          }),
+      )
       const session = yield* store.get(sessionID)
       if (!session) return
       const firstUser = yield* SessionHistory.firstUserMessage(db, session.id)
       if (!firstUser) return
-      const text = !isUntitled(session)
+      const currentTitle = session.title && !isUntitled(session) ? session.title : undefined
+      const text = currentTitle
         ? yield* store.context(session.id).pipe(
             Effect.map((messages) => {
-              const original = `Original request:\n${firstUser.text.slice(0, MAX_FIRST_MESSAGE_LENGTH)}`
+              const original = `Original request:\n${TextBoundary.head(firstUser.text, MAX_FIRST_MESSAGE_LENGTH)}`
               const recent = messages
                 .flatMap((message) => {
                   if (message.type === "user" && message.id !== firstUser.id) return [`User: ${message.text.trim()}`]
@@ -131,12 +162,12 @@ export const layer = Layer.effect(
                   return text ? [`Assistant: ${text}`] : []
                 })
                 .join("\n\n")
-              if (!recent) return conversationPrompt(original)
+              if (!recent) return conversationPrompt(original, currentTitle)
               const prefix = `${original}\n\nRecent conversation:\n`
-              const budget = MAX_CONTEXT_LENGTH - conversationPrompt("").length - prefix.length
-              return conversationPrompt(`${prefix}${recent.slice(-budget)}`)
+              const budget = MAX_CONTEXT_LENGTH - conversationPrompt("", currentTitle).length - prefix.length
+              return conversationPrompt(`${prefix}${TextBoundary.tail(recent, budget)}`, currentTitle)
             }),
-            Effect.orElseSucceed(() => messagePrompt(firstUser.text)),
+            Effect.orElseSucceed(() => messagePrompt(firstUser.text, currentTitle)),
           )
         : messagePrompt(firstUser.text)
       const selection = yield* context.selectTitle(session)
@@ -149,7 +180,7 @@ export const layer = Layer.effect(
       if (!title) return
       const expectedSequence = (yield* Bus.latestSequence(db, sessionID)) + 1
       const current = yield* store.get(sessionID)
-      if (!current || current.title !== session.title || current.title === truncate(title)) return
+      if (!current || watch.renamed || current.title !== session.title || current.title === truncate(title)) return
       yield* bus
         .publish(
           SessionEvent.Renamed,
@@ -160,7 +191,7 @@ export const layer = Layer.effect(
           { commit: (sequence) => (sequence === expectedSequence ? Effect.void : Effect.die(titleChanged)) },
         )
         .pipe(Effect.catchDefect((defect) => (defect === titleChanged ? Effect.void : Effect.die(defect))))
-    })
+    }, Effect.scoped)
     return Service.of({ generate })
   }),
 )

@@ -130,11 +130,13 @@ const FAST = {
   readinessWaitMs: 50,
   readinessPollMs: 1,
   shortResetMarginMs: 1,
+  waiterWaitMs: 1_000,
 } as const
 
 function configure(overrides: {
   timing?: Partial<import("@opencode/core/plugin/larpcode-auto-rotate").AutoRotateTiming>
   rotate?: () => Promise<import("@opencode/core/larpcode-egress-service").RotationOutcome>
+  failController?: string
 }) {
   plugin._resetAutoRotateForTests(overrides)
 }
@@ -464,6 +466,127 @@ describe("auto-rotate resume after rotation", () => {
     expect(calls.prompt).toHaveLength(1)
   })
 
+  test("a same-/64 IPv6 rotation counts as failed and is not probed", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "2a09:bac5:509:2e6::4a:6f",
+    })
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, rotationBudget: 5 },
+      rotate: async () => {
+        rotateCalls += 1
+        if (rotateCalls === 1) {
+          return rotated({
+            ip_before: "2a09:bac5:509:2e6::4a:6f",
+            ip_after: "2a09:bac5:509:2e6::4a:8e",
+          })
+        }
+        return rotated({
+          ip_before: "2a09:bac5:509:2e6::4a:8e",
+          ip_after: "2a09:bac5:50a:36e6::578:6",
+        })
+      },
+    })
+
+    await runResponse("ses_chat")
+    const event = retryEvent("ses_chat")
+    await runRetry(event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(rotateCalls).toBe(2)
+    expect(calls.create).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(1)
+    // The refusal burned the original /64, so the same-/64 result was skipped.
+    expect(history.isBurnedIp("2a09:bac5:509:2e6::4a:8e")).toBe(true)
+  })
+
+  test("a probe limit burns the canonical /64 and skips another address in that prefix", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "2a09:bac5:509:2e6::4a:6f",
+    })
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, rotationBudget: 5 },
+      rotate: async () => {
+        rotateCalls += 1
+        if (rotateCalls === 1) {
+          return rotated({
+            ip_before: "2a09:bac5:509:2e6::4a:6f",
+            ip_after: "2a09:bac5:50a:36e6::578:6",
+          })
+        }
+        if (rotateCalls === 2) {
+          return rotated({
+            ip_before: "2a09:bac5:50a:36e6::578:6",
+            ip_after: "2a09:bac5:50a:36e6::578:99",
+          })
+        }
+        return rotated({
+          ip_before: "2a09:bac5:50a:36e6::578:99",
+          ip_after: "2a09:bac5:50b:36e6::578:7",
+        })
+      },
+    })
+    probeOutcomes = [limitMessages, pongMessages]
+
+    await runResponse("ses_chat")
+    const event = retryEvent("ses_chat")
+    await runRetry(event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(rotateCalls).toBe(3)
+    expect(calls.create).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(2)
+    expect(history.isBurnedIp("2a09:bac5:50a:36e6::578:99")).toBe(true)
+    expect(history.burnedIps()[0]).toMatchObject({
+      ip: "2a09:bac5:50a:36e6::",
+      reason: "quota limit",
+      mode: "warp",
+    })
+  })
+
+  test("a same-ip WARP rotation failure pauses and settles waiting chats", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "2a09:bac5:509:2e6::4a:6f",
+    })
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, rotationBudget: 5, retryWaitMs: 5_000, streakPauseMs: 60_000 },
+      rotate: async () => {
+        rotateCalls += 1
+        return failed({
+          ip_before: "2a09:bac5:509:2e6::4a:6f",
+          step: "same-ip",
+          error: "WARP returned the same egress IPv6 /64 prefix (2a09:bac5:509:2e6::) as before rotation.",
+        })
+      },
+    })
+
+    await runResponse("ses_chat")
+    const started = Date.now()
+    const event = retryEvent("ses_chat")
+    await runRetry(event)
+    expect(event.decision).toEqual({ retry: false })
+    expect(rotateCalls).toBe(1)
+    expect(Date.now() - started).toBeLessThan(500)
+
+    // A new refusal during the cooldown must not immediately start another hop.
+    await runResponse("ses_other")
+    const other = retryEvent("ses_other")
+    await runRetry(other)
+    expect(other.decision).toEqual({ retry: false })
+    expect(rotateCalls).toBe(1)
+  })
+
   test("probe retries a transport error once, then answers pong", async () => {
     process.env.LARPCODE_EGRESS = "warp"
     state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
@@ -523,7 +646,7 @@ describe("auto-rotate resume after rotation", () => {
       timing: { ...FAST, rotationBudget: 2 },
       rotate: async () => {
         rotateCalls += 1
-        return rotated()
+        return rotated({ ip_after: `203.0.113.${5 + rotateCalls}` })
       },
     })
     probeOutcomes = [limitMessages, limitMessages]
@@ -546,7 +669,7 @@ describe("auto-rotate resume after rotation", () => {
       timing: { ...FAST, rotationBudget: 2 },
       rotate: async () => {
         rotateCalls += 1
-        return rotated()
+        return rotated({ ip_after: `203.0.113.${5 + rotateCalls}` })
       },
     })
     probeOutcomes = Array.from({ length: 8 }, () => limitMessages)
@@ -560,6 +683,66 @@ describe("auto-rotate resume after rotation", () => {
     expect(calls.create).toHaveLength(1)
     expect(calls.prompt).toHaveLength(8)
     expect(calls.remove).toHaveLength(0)
+  })
+
+  test("a probe prompt-level free-limit error is classified as a limit and drops a reused probe chat when back_at repeats", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let rotateCalls = 0
+    configure({
+      timing: FAST,
+      rotate: async () => {
+        rotateCalls += 1
+        return rotated({ ip_after: `203.0.113.${5 + rotateCalls}` })
+      },
+    })
+    impl.prompt = () =>
+      Effect.fail(
+        Object.assign(new Error("free usage limit reached"), {
+          type: "provider.free-limit",
+          retryAfterMs: 600_000,
+        }),
+      )
+
+    await runResponse("ses_prompt_limit")
+    const event = retryEvent("ses_prompt_limit")
+    await runRetry(event)
+
+    // The first prompt-level limit burned that address and kept rotating.
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(rotateCalls).toBe(2)
+    expect(calls.prompt).toHaveLength(2)
+    expect(history.isBurnedIp("203.0.113.6")).toBe(true)
+    // The second address reported the same back_at, so the probe chat itself
+    // is limited: it was deleted and the answer is treated as unknown.
+    expect(calls.remove).toHaveLength(1)
+    expect(readProbeStore()).toMatchObject({ count: 2, drop: true })
+    expect(readProbeStore()!.sid).toBeUndefined()
+    expect(readProbeStore()!.last_spent).toBeUndefined()
+  })
+
+  test("a timed-out retry waiter is removed so the controller stops retrying failed rounds", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, rotationBudget: 1, retryWaitMs: 5_000, retryWaitChunkMs: 5, waiterWaitMs: 30 },
+      rotate: async () => {
+        rotateCalls += 1
+        return failed()
+      },
+    })
+
+    await runResponse("ses_waiter_timeout")
+    const event = retryEvent("ses_waiter_timeout")
+    const started = Date.now()
+    await runRetry(event)
+
+    expect(event.decision).toEqual({ retry: false })
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(rotateCalls).toBe(1)
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(rotateCalls).toBe(1)
   })
 
   test("a failed rotation is retried while chats wait, up to 3 times, then gives up", async () => {
@@ -1059,7 +1242,7 @@ describe("auto-rotate resume after rotation", () => {
 
   test.each(["starting", "rotating"] as const)("waits for egress readiness before probing while %s", async (phase) => {
     process.env.LARPCODE_EGRESS = "warp"
-    state.setEgressSnapshot({ mode: "warp", phase, exitIp: "203.0.113.5" })
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
     let readyAt = 0
     let createdAt = 0
     const timer = setTimeout(() => {
@@ -1071,6 +1254,9 @@ describe("auto-rotate resume after rotation", () => {
       timing: { ...FAST, rotationBudget: 1, readinessWaitMs: 500, readinessPollMs: 5 },
       rotate: async () => {
         rotateCalls += 1
+        // A rotation can leave the tunnel starting or rotating while the probe
+        // waits for readiness before sending its own request.
+        state.setEgressSnapshot({ mode: "warp", phase, exitIp: "203.0.113.5" })
         return rotated({ ip_after: "203.0.113.6" })
       },
     })
@@ -1174,5 +1360,107 @@ describe("auto-rotate resume after rotation", () => {
     expect(calls.remove).toHaveLength(0)
     release()
     await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+
+  test("an unexpected controller failure releases waiting chats so they fail instead of sticking", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let rotateCalls = 0
+    const warnings: string[] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "))
+    }
+    try {
+      configure({
+        timing: { ...FAST, waiterWaitMs: 2_000 },
+        failController: "controller exploded",
+        rotate: async () => {
+          rotateCalls += 1
+          return rotated()
+        },
+      })
+
+      await runResponse("ses_controller_failure")
+      const event = retryEvent("ses_controller_failure")
+      const started = Date.now()
+      await runRetry(event)
+      expect(event.decision).toEqual({ retry: false })
+      expect(Date.now() - started).toBeLessThan(500)
+      expect(rotateCalls).toBe(0)
+      expect(warnings.some((line) => line.includes("controller failed: Error: controller exploded"))).toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(rotateCalls).toBe(0)
+    } finally {
+      console.warn = originalWarn
+    }
+  })
+
+  test("retry does not resume a stale rotation after the snapshot switches to Direct", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let rotateCalls = 0
+    configure({
+      timing: FAST,
+      rotate: async () => {
+        rotateCalls += 1
+        return rotated()
+      },
+    })
+
+    await runResponse("ses_stale_ready")
+    await waitFor(() => rotateCalls === 1 && calls.prompt.length === 1, "rotation settle")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+
+    const event = retryEvent("ses_stale_ready")
+    await runRetry(event)
+    expect(event.decision).toEqual({ retry: false })
+  })
+
+  test("a hung rotation cannot keep a session waiting forever", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let release!: (outcome: import("@opencode/core/larpcode-egress-service").RotationOutcome) => void
+    const gate = new Promise<import("@opencode/core/larpcode-egress-service").RotationOutcome>((resolve) => {
+      release = resolve
+    })
+    configure({
+      timing: { ...FAST, waiterWaitMs: 40 },
+      rotate: () => gate,
+    })
+
+    await runResponse("ses_hung")
+    const event = retryEvent("ses_hung")
+    const started = Date.now()
+    await runRetry(event)
+    const elapsed = Date.now() - started
+    expect(event.decision).toEqual({ retry: false })
+    expect(elapsed).toBeGreaterThanOrEqual(30)
+    expect(elapsed).toBeLessThan(500)
+
+    release(rotated())
+    await waitFor(() => calls.prompt.length === 1, "late probe finish")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+
+  test("rotates Tor when both settings and the live snapshot select Tor", async () => {
+    process.env.LARPCODE_EGRESS = "tor"
+    state.setEgressSnapshot({ mode: "tor", phase: "ready", exitIp: "198.51.100.8" })
+    let rotateCalls = 0
+    configure({
+      timing: FAST,
+      rotate: async () => {
+        rotateCalls += 1
+        return rotated({ mode: "tor", ip_before: "198.51.100.8", ip_after: "198.51.100.9" })
+      },
+    })
+
+    await runResponse("ses_tor")
+    const event = retryEvent("ses_tor")
+    await runRetry(event)
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(rotateCalls).toBe(1)
+    expect(calls.prompt).toHaveLength(1)
   })
 })

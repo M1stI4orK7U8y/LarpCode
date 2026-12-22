@@ -1,6 +1,4 @@
 import { AsyncLocalStorage } from "node:async_hooks"
-import { findImpersonate } from "./larpcode-dependencies.js"
-import { impersonateFetch } from "./larpcode-impersonate-fetch.js"
 import {
   EgressNotReadyError,
   getEgressSnapshot,
@@ -15,9 +13,11 @@ import {
   type RouteReason,
 } from "./larpcode-egress-state.js"
 
-// One route module for every LarpCode request. The model/provider path, the
-// CLI/server global fetch wrapper, curl-impersonate, and clients that apply the
-// server descriptor all make their decision here. Nothing else proxies traffic.
+// One route module for every LarpCode request. The model/provider path and the
+// CLI/server global fetch wrapper make their decision here. Nothing else proxies
+// traffic. opencode.ai must go through the runtime's native fetch: the gateway
+// rejects curl-impersonate's TLS/client fingerprint with a synthetic 429 even
+// when headers and body match the official client.
 
 export type RouteTarget = string | URL | Request
 
@@ -189,12 +189,12 @@ export type TunnelTransport = "bun-proxy" | "curl-impersonate"
 export function selectTransport(
   decision: DecidedRoute,
   snapshot: EgressSnapshot,
-  options: { impersonate?: boolean } = {},
+  _options: { impersonate?: boolean } = {},
 ): TunnelTransport {
   if (decision.reason === "not-ready") throw new EgressNotReadyError(snapshot)
-  if (decision.route === "direct") return "bun-proxy"
-  const wantsImpersonate = options.impersonate ?? Boolean(findImpersonate())
-  if (wantsImpersonate && isOpencodeHost(decision.host)) return "curl-impersonate"
+  // Native Bun fetch is required for opencode.ai (curl-impersonate is rejected
+  // by the gateway with a synthetic 429). Keep the selector shape for callers
+  // and diagnostics, but never pick the impersonation subprocess.
   return "bun-proxy"
 }
 
@@ -209,13 +209,6 @@ function tunnelProxyUrl(route: "warp" | "tor", snapshot: EgressSnapshot): string
   const url = snapshot.tor?.httpUrl
   if (!url) throw new EgressNotReadyError(snapshot, "Tor HTTP bridge endpoint is missing")
   return url
-}
-
-function curlProxyUrl(route: "warp" | "tor", snapshot: EgressSnapshot): string {
-  if (route === "warp") return tunnelProxyUrl("warp", snapshot)
-  const socks = snapshot.tor?.socksUrl
-  if (!socks) throw new EgressNotReadyError(snapshot, "Tor SOCKS endpoint is missing")
-  return socks.replace(/^socks5:\/\//i, "socks5h://")
 }
 
 function withInit(input: RouteTarget, init: RequestInit | undefined): { input: Parameters<typeof fetch>[0]; init?: RequestInit } {
@@ -249,15 +242,6 @@ async function sendRouted(
 
   const directMode = snapshot.mode === "direct" && decision.route === "direct"
   if (directMode) {
-    if (
-      options.directBase !== false &&
-      options.allowImpersonate !== false &&
-      isOpencodeHost(decision.host) &&
-      findImpersonate()
-    ) {
-      options.onTransport?.("curl-impersonate")
-      return impersonateFetch(input, init, { proxy: undefined })
-    }
     options.onTransport?.(options.baseTransport ?? "native")
     return baseFetch(input as Parameters<typeof fetch>[0], init)
   }
@@ -270,18 +254,10 @@ async function sendRouted(
   }
 
   const proxy = decision.route === "direct" ? false : tunnelProxyUrl(decision.route, snapshot)
-  const selected =
-    decision.route !== "direct" && options.allowImpersonate !== false
-      ? selectTransport(decision, snapshot)
-      : "bun-proxy"
-  const transport: RouteTransport =
-    selected === "curl-impersonate" ? "curl-impersonate" : (options.baseTransport ?? "native")
+  const transport: RouteTransport = options.baseTransport ?? "native"
   options.onTransport?.(transport)
 
   return routing.run(true, async () => {
-    if (transport === "curl-impersonate") {
-      return impersonateFetch(input, init, { proxy: curlProxyUrl(decision.route as "warp" | "tor", snapshot) })
-    }
     const request = withInit(input, init)
     const nextInit = { ...(request.init ?? {}), proxy } as RequestInit & { proxy?: string | false }
     return baseFetch(request.input, nextInit as RequestInit)
@@ -420,9 +396,6 @@ export function installGlobalEgressFetch(): boolean {
     const parsed = parseTarget(input as RouteTarget)
     if (!parsed) return original(input, init)
     if (snapshot.mode === "direct") {
-      if (isOpencodeHost(parsed.host) && findImpersonate()) {
-        return impersonateFetch(input as RouteTarget, init, { proxy: undefined })
-      }
       return original(input, init)
     }
     const decision = decideRoute(snapshot.mode, input as RouteTarget, snapshot)

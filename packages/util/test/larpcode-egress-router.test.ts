@@ -234,15 +234,15 @@ describe("NO_PROXY matching", () => {
 })
 
 describe("transport selection and routing guards", () => {
-  test("selects curl-impersonate only for opencode.ai tunnel requests when available", () => {
+  test("never selects curl-impersonate for opencode.ai or any other tunnel request", () => {
     const warpOpencode = decideRoute("warp", "https://api.opencode.ai/v1", warpReady)
     const warpKilo = decideRoute("warp", "https://api.kilo.ai/v1", warpReady)
     const torOpencode = decideRoute("tor", "https://api.opencode.ai/v1", torReady)
     const directDecision = decideRoute("direct", "https://api.opencode.ai/v1", direct)
-    expect(selectTransport(warpOpencode, warpReady, { impersonate: true })).toBe("curl-impersonate")
+    expect(selectTransport(warpOpencode, warpReady, { impersonate: true })).toBe("bun-proxy")
     expect(selectTransport(warpOpencode, warpReady, { impersonate: false })).toBe("bun-proxy")
     expect(selectTransport(warpKilo, warpReady, { impersonate: true })).toBe("bun-proxy")
-    expect(selectTransport(torOpencode, torReady, { impersonate: true })).toBe("curl-impersonate")
+    expect(selectTransport(torOpencode, torReady, { impersonate: true })).toBe("bun-proxy")
     expect(selectTransport(directDecision, direct, { impersonate: true })).toBe("bun-proxy")
   })
 

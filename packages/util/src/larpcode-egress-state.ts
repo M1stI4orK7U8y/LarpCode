@@ -4,8 +4,9 @@
 // credentials.
 
 import { appendFileSync, mkdirSync } from "node:fs"
-import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { roots } from "#global-roots"
+import { canonicalEgressIdentity } from "./larpcode-egress-identity.js"
 
 export type EgressMode = "direct" | "warp" | "tor"
 export type EgressPhase = "off" | "starting" | "ready" | "active" | "rotating" | "failed" | "stopping"
@@ -341,9 +342,10 @@ export function recordRotationHistory(entry: RotationHistoryEntry): EgressSnapsh
 
 /** Mark an exit IP burned in the in-memory usage view. */
 export function markIpBurned(ip: string | undefined | null, now = Date.now()): EgressSnapshot {
-  if (!ip) return snapshot
+  const target = canonicalEgressIdentity(ip) || (typeof ip === "string" ? ip.trim() : "")
+  if (!target) return snapshot
   const usage = (snapshot.ipUsage ?? []).map((item) =>
-    item.ip === ip ? { ...item, burnedAt: item.burnedAt ?? now } : item,
+    (canonicalEgressIdentity(item.ip) || item.ip) === target ? { ...item, burnedAt: item.burnedAt ?? now } : item,
   )
   return updateEgressSnapshot({ ...snapshot, ipUsage: usage }, false)
 }
@@ -407,14 +409,16 @@ export function rawFetch(): typeof fetch {
   return rawFetchImpl ?? fetch
 }
 
+export function larpcodeGlobalDataDir(): string {
+  return roots("opencode").data
+}
+
 export function larpcodeDataDir(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
-  return join(data, "opencode", "larpcode")
+  return join(larpcodeGlobalDataDir(), "larpcode")
 }
 
 export function diagLogPath(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
-  return join(data, "opencode", "log", "larpcode-diag.log")
+  return join(larpcodeGlobalDataDir(), "log", "larpcode-diag.log")
 }
 
 export function diag(line: string): void {

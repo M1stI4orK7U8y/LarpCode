@@ -15,6 +15,7 @@ import {
   resetEgressHistory,
   rotationHistory,
 } from "../src/larpcode-egress-history.js"
+import { nextFreeReset } from "../src/larpcode-egress-identity.js"
 
 const savedData = process.env.XDG_DATA_HOME
 const tempDirs: string[] = []
@@ -118,6 +119,43 @@ describe("persisted egress history", () => {
     clearBurnedIps()
     expect(burnedIps(now + 5_000)).toEqual([])
     expect(ipUsage(now)[0]?.burnedAt).toBeUndefined()
+  })
+
+  test("burns IPv6 /64 prefixes until the daily reset and dedupes legacy exact addresses", () => {
+    isolate()
+    const now = Date.UTC(2026, 11, 22, 10, 0, 0)
+    const reset = nextFreeReset(now)
+    noteIpUsage("2a09:bac5:509:2e6::4a:6f", { tokens: 5 }, now)
+    expect(burnIp("2a09:bac5:509:2e6::4a:6f", "quota limit", "warp", now)).toEqual([
+      { ip: "2a09:bac5:509:2e6::", at: now, reason: "quota limit", mode: "warp" },
+    ])
+    expect(isBurnedIp("2a09:bac5:509:2e6::4a:8e", now + 1_000)).toBe(true)
+    expect(isBurnedIp("2a09:bac5:509:2e6::4a:8e", reset - 1)).toBe(true)
+    expect(isBurnedIp("2a09:bac5:509:2e6::4a:8e", reset)).toBe(false)
+    expect(isBurnedIp("2a09:bac5:50a:36e6::578:6", now)).toBe(false)
+    expect(ipUsage(now)[0]?.burnedAt).toBe(now)
+
+    burnIp("2a09:bac5:509:2e6::4a:8e", "same prefix", "warp", now + 5_000)
+    expect(burnedIps(now + 5_000)).toEqual([
+      { ip: "2a09:bac5:509:2e6::", at: now + 5_000, reason: "same prefix", mode: "warp" },
+    ])
+
+    const file = historyPath()
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        burned: [
+          { ip: "2a09:bac5:509:2e6::4a:6f", at: now - 2_000, reason: "old", mode: "warp" },
+          { ip: "2a09:bac5:509:2e6::4a:8e", at: now - 1_000, reason: "new", mode: "warp" },
+          { ip: "2a09:bac5:50a:36e6::578:6", at: now - 3_000, reason: "other", mode: "warp" },
+        ],
+      }),
+      "utf8",
+    )
+    expect(burnedIps(now)).toEqual([
+      { ip: "2a09:bac5:509:2e6::", at: now - 1_000, reason: "new", mode: "warp" },
+      { ip: "2a09:bac5:50a:36e6::", at: now - 3_000, reason: "other", mode: "warp" },
+    ])
   })
 
   test("counts per-IP requests and tokens, preserving firstAt and updating lastAt", () => {

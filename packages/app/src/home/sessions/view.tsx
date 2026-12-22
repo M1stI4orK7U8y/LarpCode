@@ -231,7 +231,7 @@ export function HomeSessionsView(props: HomeSessionsViewProps) {
           hoveredSession={hover.sessionID}
           onHoverSession={(sessionID) => setHover("sessionID", sessionID)}
         />
-        <Show when={props.groups.length > 0 && (props.canCreateSession || props.canImportSession)}>
+        <Show when={props.canCreateSession || props.canImportSession}>
           <div class="pointer-events-none absolute right-0 top-[68px] z-20 flex items-center gap-1 md:top-[84px] lg:top-[108px]">
             <Show when={props.canImportSession}>
               <Button
@@ -303,11 +303,7 @@ export function HomeSessionsView(props: HomeSessionsViewProps) {
             )}
           </Match>
           <Match when={props.listView.status === "ready" && props.groups.length === 0}>
-            <HomeSessionsEmpty
-              onNewSession={props.canCreateSession ? props.onCreateSession : undefined}
-              onImportSession={props.canImportSession ? props.onImportSession : undefined}
-              language={props.language}
-            />
+            <HomeSessionsEmpty language={props.language} />
           </Match>
           <Match when={props.listView.status === "ready"}>
             <div ref={props.onSetContent} class="flex flex-col pt-1 pr-3 pb-16 md:pt-3">
@@ -986,11 +982,7 @@ function HomeSessionProjectName(props: { name: string; search?: boolean }) {
   )
 }
 
-function HomeSessionsEmpty(props: {
-  onNewSession?: () => void
-  onImportSession?: () => void
-  language: ReturnType<typeof useLanguage>
-}) {
+function HomeSessionsEmpty(props: { language: ReturnType<typeof useLanguage> }) {
   return (
     <div class="flex min-h-full flex-col items-center gap-4 px-6 pt-[52px] text-center">
       <div
@@ -1009,30 +1001,6 @@ function HomeSessionsEmpty(props: {
       >
         {props.language.t("home.sessions.empty.description")}
       </p>
-      <Show when={props.onNewSession || props.onImportSession}>
-        <div class="flex flex-wrap items-center justify-center gap-2">
-          <Show when={props.onNewSession}>
-            {(onNewSession) => (
-              <Button data-action="home-new-session" variant="neutral" size="normal" icon="edit" onClick={onNewSession()}>
-                {props.language.t("command.session.new")}
-              </Button>
-            )}
-          </Show>
-          <Show when={props.onImportSession}>
-            {(onImportSession) => (
-              <Button
-                data-action="home-import-session"
-                variant="neutral"
-                size="normal"
-                icon="download"
-                onClick={onImportSession()}
-              >
-                {props.language.t("home.sessions.import.action")}
-              </Button>
-            )}
-          </Show>
-        </div>
-      </Show>
     </div>
   )
 }

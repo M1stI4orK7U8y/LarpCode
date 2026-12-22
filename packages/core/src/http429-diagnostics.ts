@@ -1,7 +1,9 @@
 import { appendFileSync, mkdirSync } from "node:fs"
-import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname } from "node:path"
 import { classifyProviderFailure } from "@opencode/ai/route"
+import { diagLogPath } from "@opencode/util/larpcode-egress-state"
+
+export { diagLogPath }
 
 // Always-on, redacted diagnostics for HTTP 429 responses. Free-pool refusals
 // are hard to distinguish from request-shape or TLS-triggered errors, so the
@@ -94,11 +96,6 @@ export function formatHttp429Diagnostic(input: Http429DiagnosticInput): string {
     `server=${token(server)}`,
     `cf_ray=${token(cfRay)}`,
   ].join(" ")
-}
-
-export function diagLogPath(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
-  return join(data, "opencode", "log", "larpcode-diag.log")
 }
 
 export function recordHttp429(input: Http429DiagnosticInput): string {

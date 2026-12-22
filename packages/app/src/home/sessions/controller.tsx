@@ -816,6 +816,24 @@ export function createHomeSessionsController(home: HomeController) {
     )
   }
 
+  function importTargetDirectory(): string | undefined {
+    const project = home.project.newSession()?.worktree
+    if (project) return project
+    const selected = home.selection.value().directory
+    if (selected) return selected
+    const ctx = home.server.focusedContext()
+    if (!ctx) return undefined
+    return (
+      ctx.projects.last()?.worktree ||
+      ctx.projects.unique()[0]?.worktree ||
+      ctx.sync.data.project[0]?.worktree ||
+      ctx.sync.data.path.directory ||
+      ctx.sync.data.path.worktree ||
+      ctx.sync.data.path.home ||
+      undefined
+    )
+  }
+
   return {
     copy: {
       language,
@@ -839,10 +857,10 @@ export function createHomeSessionsController(home: HomeController) {
       showProjectName: () => !home.project.selected(),
       server: () => home.selection.value().server,
       canCreate: () => !!home.project.newSession(),
-      canImport: () => !!platform.opencodeImport && !!home.project.newSession(),
+      canImport: () => !!platform.opencodeImport && !!importTargetDirectory(),
       import: () => {
         const conn = home.server.focused()
-        const directory = home.project.newSession()?.worktree
+        const directory = importTargetDirectory()
 
         if (!conn || !directory || !platform.opencodeImport) return
         dispatchImport({ type: "import.requested", target: { conn, directory } })

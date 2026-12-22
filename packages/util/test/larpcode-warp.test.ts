@@ -11,15 +11,18 @@ import {
   probeWarpTrace,
   randomCredential,
   renderWireproxyConfig,
+  restoredWarpRotation,
   rotateWarp,
   waitForWarpTrace,
   warpHandshakeSeen,
   warpHandshakeTimedOut,
   warpHandshakeUnanswered,
+  warpIdentityRejection,
   warpRotationStatus,
   wireproxyRunArgs,
   wireproxyTestArgs,
 } from "../src/larpcode-warp.js"
+import { burnIp, clearBurnedIps } from "../src/larpcode-egress-history.js"
 import { larpcodeDataDir } from "../src/larpcode-egress-state.js"
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-warp-test-"))
@@ -241,11 +244,38 @@ describe("WARP rotation classification", () => {
   test.each([
     ["rotated", "203.0.113.10", "203.0.113.20"],
     ["same_ip", "203.0.113.10", "203.0.113.10"],
+    ["rotated", "2a09:bac5:509:2e6::4a:6f", "2a09:bac5:50a:36e6::578:6"],
+    ["same_ip", "2a09:bac5:509:2e6::4a:6f", "2a09:bac5:509:2e6::4a:8e"],
     ["unverified", null, "203.0.113.20"],
     ["unverified", "203.0.113.10", null],
     ["unverified", undefined, undefined],
   ] as const)("classifies %s for %s -> %s", (expected, before, after) => {
     expect(warpRotationStatus(before, after)).toBe(expected)
+  })
+
+  test("rejects the same IPv6 /64, burned /64 prefixes, and burned IPv4 addresses", () => {
+    const now = Date.UTC(2026, 11, 22, 10, 0, 0)
+    try {
+      expect(
+        warpIdentityRejection("2a09:bac5:509:2e6::4a:6f", "2a09:bac5:509:2e6::4a:8e", { now }),
+      ).toMatchObject({ step: "same-ip" })
+      expect(
+        warpIdentityRejection("2a09:bac5:509:2e6::4a:6f", "2a09:bac5:50a:36e6::578:6", { now }),
+      ).toBeUndefined()
+
+      burnIp("2a09:bac5:50a:36e6::578:6", "quota limit", "warp", now)
+      expect(
+        warpIdentityRejection("2a09:bac5:509:2e6::4a:6f", "2a09:bac5:50a:36e6::578:99", { now }),
+      ).toMatchObject({ step: "burned" })
+      expect(
+        warpIdentityRejection(null, "2a09:bac5:50a:36e6::578:99", { now }),
+      ).toMatchObject({ step: "burned" })
+
+      burnIp("203.0.113.9", "quota limit", "warp", now)
+      expect(warpIdentityRejection("203.0.113.5", "203.0.113.9", { now })).toMatchObject({ step: "burned" })
+    } finally {
+      clearBurnedIps()
+    }
   })
 })
 
@@ -328,5 +358,95 @@ describe("WARP rotation failure honesty", () => {
         /* already exited */
       }
     }
+  })
+
+  test("rotation cancelled before registering stops immediately", async () => {
+    const dir = path.join(larpcodeDataDir(), "egress", "owner-cancel", "warp")
+    fs.mkdirSync(dir, { recursive: true })
+    const fakeWireproxy = path.join(root, "wireproxy-cancel.exe")
+    const fakeWgcf = path.join(root, "wgcf-cancel.exe")
+    fs.writeFileSync(fakeWireproxy, "not an executable")
+    fs.writeFileSync(fakeWgcf, "not an executable")
+    process.env.LARPCODE_WIREPROXY_BIN = fakeWireproxy
+    process.env.LARPCODE_WGCF_BIN = fakeWgcf
+
+    const outcome = await rotateWarp({
+      owner: "owner-cancel",
+      ipBefore: "203.0.113.55",
+      skipDependencies: true,
+      log: () => undefined,
+      cancelled: () => true,
+    })
+    expect(outcome).toMatchObject({
+      status: "failed",
+      step: "cancelled",
+      error: "WARP rotation was cancelled",
+      ip_before: "203.0.113.55",
+    })
+    expect(outcome.steps).toEqual(["ip_before=203.0.113.55"])
+  })
+})
+
+describe("restored WARP rotation outcome", () => {
+  const tunnel = (exitIp: string) =>
+    ({
+      dir: "/state",
+      configPath: "/state/wireproxy.conf",
+      pidFile: "/state/wireproxy.pid",
+      logPath: "/state/wireproxy.log",
+      httpPort: 41001,
+      socksPort: 41002,
+      healthPort: 41003,
+      username: "u:p",
+      password: "p",
+      httpUrl: "http://u:p@127.0.0.1:41001",
+      socksUrl: "socks5://u:p@127.0.0.1:41002",
+      exitIp,
+    }) as const
+
+  test("a restored previous profile on a fresh identity counts as a successful rotation", () => {
+    const outcome = restoredWarpRotation(
+      "2a09:bac5:509:2e6::4a:6f",
+      tunnel("2a09:bac5:50c:1937::283:17") as never,
+      { step: "burned", error: "fresh profile landed on a burned prefix" },
+      undefined,
+      [],
+      undefined,
+    )
+    expect(outcome).toMatchObject({
+      status: "rotated",
+      ip_before: "2a09:bac5:509:2e6::4a:6f",
+      ip_after: "2a09:bac5:50c:1937::283:17",
+    })
+    expect(outcome.steps).toContain("previous restored ip=2a09:bac5:50c:1937::283:17")
+    expect(outcome.steps).toContain("previous profile has a fresh identity")
+    expect(outcome.steps).toContain("ip_after=2a09:bac5:50c:1937::283:17")
+  })
+
+  test("a restored previous profile on the same or a burned identity keeps the tunnel and reports failure", () => {
+    const rejection = {
+      step: "same-ip" as const,
+      error: "WARP returned the same egress IPv6 /64 prefix (2a09:bac5:509:2e6::) as before rotation.",
+    }
+    const outcome = restoredWarpRotation(
+      "2a09:bac5:509:2e6::4a:6f",
+      tunnel("2a09:bac5:509:2e6::4a:8e") as never,
+      { step: "burned", error: "fresh profile landed on a burned prefix" },
+      120_000,
+      [],
+      rejection,
+    )
+    expect(outcome).toMatchObject({
+      status: "failed",
+      step: "burned",
+      keptPrevious: true,
+      retryAfterMs: 120_000,
+      ip_before: "2a09:bac5:509:2e6::4a:6f",
+      tunnel: { exitIp: "2a09:bac5:509:2e6::4a:8e" },
+    })
+    if (outcome.status !== "failed") throw new Error("expected failed outcome")
+    expect(outcome.error).toContain("previous WARP connection is still on")
+    expect(outcome.steps).toContain("previous restored ip=2a09:bac5:509:2e6::4a:8e")
+    expect(outcome.steps).not.toContain("previous profile has a fresh identity")
   })
 })

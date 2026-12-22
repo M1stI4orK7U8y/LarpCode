@@ -5,11 +5,19 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
-import { getEgressSnapshot, larpcodeDataDir } from "@opencode/util/larpcode-egress-state"
+import { decideRoute } from "@opencode/util/larpcode-egress-router"
+import { isBurnedIp } from "@opencode/util/larpcode-egress-history"
+import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
+import {
+  getEgressSnapshot,
+  larpcodeDataDir,
+  type EgressMode,
+  type EgressSnapshot,
+} from "@opencode/util/larpcode-egress-state"
 import { Cause, Effect, Exit } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { burnCurrentEgressIp, rotateEgress, type RotationOutcome } from "../larpcode-egress-service.js"
+import { burnCurrentEgressIp, burnEgressIp, rotateEgress, type RotationOutcome } from "../larpcode-egress-service.js"
 
 // LarpCode auto-rotate on opencode.ai free-pool refusal.
 //
@@ -123,6 +131,7 @@ export type AutoRotateTiming = {
   readonly shortResetWaitMs: number
   readonly shortResetMarginMs: number
   readonly pendingMaxAgeMs: number
+  readonly waiterWaitMs: number
 }
 
 const DEFAULT_TIMING: AutoRotateTiming = {
@@ -151,6 +160,7 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   shortResetWaitMs: SHORT_RESET_WAIT_MS,
   shortResetMarginMs: SHORT_RESET_MARGIN_MS,
   pendingMaxAgeMs: PENDING_MAX_AGE_MS,
+  waiterWaitMs: LIMIT_RETRY_MS,
 }
 
 let timing: AutoRotateTiming = { ...DEFAULT_TIMING }
@@ -159,6 +169,7 @@ type ProbeContext = Pick<PluginContext, "session">
 
 type Waiter = {
   readonly sessionID: string
+  readonly mode: Exclude<EgressMode, "direct">
   readonly createdAt: number
   readonly promise: Promise<AutoRotateOutcome | undefined>
   resolve: (outcome: AutoRotateOutcome | undefined) => void
@@ -167,6 +178,7 @@ type Waiter = {
 
 type ReadyOutcome = {
   readonly outcome: AutoRotateOutcome
+  readonly mode: Exclude<EgressMode, "direct">
   readonly at: number
 }
 
@@ -176,6 +188,8 @@ type RoundResult = {
   readonly probe?: ProbeState
   readonly tries: number
   readonly rateLimited?: boolean
+  readonly paused?: boolean
+  readonly pauseMs?: number
   readonly stopped?: boolean
 }
 
@@ -225,6 +239,7 @@ let probeStore: ProbeStore | undefined
 
 const sleepers = new Set<() => void>()
 let rotateOverride: (() => Promise<RotationOutcome>) | undefined
+let controllerFailure: string | undefined
 
 function cancellableSleep(ms: number): Promise<boolean> {
   if (ms <= 0) return Promise.resolve(false)
@@ -266,12 +281,14 @@ function sanitizeProbeStore(raw: unknown): ProbeStore {
     ? value.recent.filter((item): item is string => typeof item === "string" && item !== "").slice(0, 5)
     : []
   const last = value.last_spent
+  const lastIp =
+    last && typeof last === "object" && typeof (last as Record<string, unknown>).ip === "string"
+      ? ((last as Record<string, unknown>).ip as string)
+      : undefined
   const lastSpent =
     last && typeof last === "object"
       ? {
-          ...(typeof (last as Record<string, unknown>).ip === "string"
-            ? { ip: (last as Record<string, unknown>).ip as string }
-            : {}),
+          ...(lastIp !== undefined ? { ip: canonicalEgressIdentity(lastIp) || lastIp } : {}),
           ...(typeof (last as Record<string, unknown>).back_at === "number" &&
           Number.isFinite((last as Record<string, unknown>).back_at as number)
             ? { back_at: (last as Record<string, unknown>).back_at as number }
@@ -364,6 +381,28 @@ export function resumeDecision(
   return { retry: true, delay: RESUME_DELAY_MS }
 }
 
+export type RotationMode = Exclude<EgressMode, "direct">
+
+/**
+ * Only rotate when the persisted selection and the live snapshot agree on a
+ * usable tunnel. A Direct request (including one that routes Direct inside
+ * WARP/Tor mode because of NO_PROXY or a loopback/private host) must never
+ * start or rotate a tunnel. `allowRotating` lets a request piggyback on the
+ * round that is already in flight.
+ */
+export function rotationMode(
+  settings: Pick<LarpcodeSettings.Resolved, "autoRotate" | "egress">,
+  snapshot: Pick<EgressSnapshot, "mode" | "phase">,
+  options: { readonly allowRotating?: boolean } = {},
+): RotationMode | undefined {
+  if (!settings.autoRotate) return undefined
+  if (settings.egress === "direct") return undefined
+  if (snapshot.mode !== settings.egress) return undefined
+  if (snapshot.phase === "ready" || snapshot.phase === "active") return settings.egress
+  if (options.allowRotating === true && snapshot.phase === "rotating") return settings.egress
+  return undefined
+}
+
 /** Rotation turn decision: one rotation at a time, spaced, and paused after a long streak. */
 export function decideRotation(
   current: {
@@ -440,6 +479,18 @@ function errorText(error: unknown): string {
   if (typeof error === "object" && error !== null && "message" in error)
     return String((error as { readonly message?: unknown }).message ?? "")
   return String(error)
+}
+
+function probeErrorRetryAfter(error: unknown): number {
+  if (!error || typeof error !== "object") return 0
+  const value = error as { readonly retryAfterMs?: unknown; readonly error?: unknown }
+  if (typeof value.retryAfterMs === "number" && Number.isFinite(value.retryAfterMs) && value.retryAfterMs > 0)
+    return value.retryAfterMs
+  if (value.error && typeof value.error === "object") {
+    const nested = (value.error as { readonly retryAfterMs?: unknown }).retryAfterMs
+    if (typeof nested === "number" && Number.isFinite(nested) && nested > 0) return nested
+  }
+  return 0
 }
 
 function epochMs(value: unknown): number | undefined {
@@ -559,17 +610,18 @@ async function deleteProbeSession(ctx: ProbeContext, sessionID: string, gen: num
 function recordProbeSpent(ip: string, backAt: number | undefined): { drop: boolean } {
   const store = loadProbeStore()
   const last = store.last_spent
+  const identity = canonicalEgressIdentity(ip) || ip
   if (
-    ip &&
+    identity &&
     last?.ip &&
-    last.ip !== ip &&
+    last.ip !== identity &&
     backAt &&
     backAt > 0 &&
     typeof last.back_at === "number" &&
     last.back_at > 0 &&
     Math.abs(last.back_at - backAt) <= timing.probeSameBackMs
   ) {
-    // Different addresses reporting the same back-at time means the probe
+    // Different identities reporting the same back-at time means the probe
     // chat itself is limited, not the address. Drop it and make a new one next time.
     const next = { ...store, drop: true }
     delete next.sid
@@ -579,7 +631,7 @@ function recordProbeSpent(ip: string, backAt: number | undefined): { drop: boole
   }
   saveProbeStore({
     ...store,
-    last_spent: { ip, ...(backAt !== undefined ? { back_at: backAt } : {}) },
+    last_spent: { ip: identity, ...(backAt !== undefined ? { back_at: backAt } : {}) },
   })
   return { drop: false }
 }
@@ -715,11 +767,20 @@ async function probeOnce(ctx: ProbeContext, model: Model.Ref, gen: number, ip: s
         type: (prompted.error as { readonly type?: unknown } | undefined)?.type,
         message: errorText(prompted.error),
       })
-      result = {
-        state: classified === "retry" ? "retry" : "failed",
-        note: errorText(prompted.error),
-        sessionID: activeID,
-      }
+      const retryAfter = probeErrorRetryAfter(prompted.error)
+      result =
+        classified === "limit"
+          ? {
+              state: "limit",
+              backAt: retryAfter > 0 ? Date.now() + retryAfter : 0,
+              note: errorText(prompted.error),
+              sessionID: activeID,
+            }
+          : {
+              state: classified === "retry" ? "retry" : "failed",
+              note: errorText(prompted.error),
+              sessionID: activeID,
+            }
     } else {
       result = await pollProbeAnswer(ctx, activeID, baseline, gen)
     }
@@ -795,10 +856,10 @@ async function probeState(ctx: ProbeContext, model: Model.Ref, gen: number, ip: 
   return result
 }
 
-function fallbackFailure(error: unknown): RotationOutcome {
+function fallbackFailure(mode: RotationMode, error: unknown): RotationOutcome {
   return {
     status: "failed",
-    mode: LarpcodeSettings.resolved().egress,
+    mode,
     ip_before: null,
     ip_after: null,
     steps: [],
@@ -806,34 +867,42 @@ function fallbackFailure(error: unknown): RotationOutcome {
   }
 }
 
-async function safeRotate(): Promise<RotationOutcome> {
+async function safeRotate(mode: RotationMode): Promise<RotationOutcome> {
   try {
-    const outcome = rotateOverride ? await rotateOverride() : await rotateEgress()
+    const outcome = rotateOverride ? await rotateOverride() : await rotateEgress(mode)
     if (outcome.status === "failed" && outcome.step === "rate-limit") {
       // The hourly cap is expected; the controller settles immediately without a warning.
     } else if (outcome.status === "failed" && outcome.retryAfterMs !== undefined) {
       // WARP registration backoff (Cloudflare 429): stop the round instead of
       // burning the budget on immediate backoff failures; the live tunnel stays up.
       console.warn(`[larpcode-auto-rotate] ${outcome.mode} rotation paused: ${outcome.error ?? "backoff"}`)
+    } else if (outcome.status === "failed" && (outcome.step === "same-ip" || outcome.step === "burned")) {
+      // No fresh /64 is available right now; pause instead of spinning.
+      console.warn(`[larpcode-auto-rotate] ${outcome.mode} rotation paused: ${outcome.error ?? outcome.step}`)
     } else if (outcome.status === "failed") {
       console.warn(`[larpcode-auto-rotate] ${outcome.mode} ${outcome.status}: ${JSON.stringify(outcome)}`)
     }
     return outcome
   } catch (error) {
     console.warn(`[larpcode-auto-rotate] rotation threw: ${String(error)}`)
-    return fallbackFailure(error)
+    return fallbackFailure(mode, error)
   }
 }
 
 async function waitForShortReset(backAt: number | undefined, gen: number): Promise<boolean> {
   if (!backAt || !Number.isFinite(backAt)) return false
   const remaining = backAt - Date.now()
-  if (remaining <= 0 || remaining > timing.shortResetWaitMs) return false
-  const cancelled = await cancellableSleep(remaining + timing.shortResetMarginMs)
-  return !cancelled && gen === state.generation
+  if (remaining > timing.shortResetWaitMs) return false
+  if (remaining > 0) {
+    const cancelled = await cancellableSleep(remaining + timing.shortResetMarginMs)
+    if (cancelled || gen !== state.generation) return false
+  }
+  // A reset time that has already passed should be re-tested immediately
+  // instead of burning another rotation on a possibly fresh address.
+  return gen === state.generation
 }
 
-async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundResult> {
+async function rotateUntilAnswer(ctx: ProbeContext, gen: number, mode: RotationMode): Promise<RoundResult> {
   const settings = LarpcodeSettings.resolved()
   if (settings.egress === "direct") {
     const outcome: AutoRotateOutcome = {
@@ -849,6 +918,20 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
     }
     return { ok: false, outcome, probe: "failed", tries: 0, stopped: true }
   }
+  if (settings.egress !== mode || getEgressSnapshot().mode !== mode) {
+    const outcome: AutoRotateOutcome = {
+      status: "failed",
+      mode,
+      ip_before: null,
+      ip_after: null,
+      steps: [],
+      step: "mode",
+      error: `Egress changed to ${settings.egress} while rotating ${mode}.`,
+      probe: "failed",
+      tries: 0,
+    }
+    return { ok: false, outcome, probe: "failed", tries: 0, stopped: true }
+  }
   const budget = Math.max(1, Math.floor(timing.rotationBudget))
   const model = state.probeModel ?? Model.Ref.parse(PROBE_MODEL)
   const autoRoute = settings.autoRotate
@@ -857,6 +940,9 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
   let limitStreak = 0
   let lastOutcome: RotationOutcome | undefined
   let lastProbe: ProbeState | undefined
+  const seen = new Set<string>()
+  const initialIdentity = canonicalEgressIdentity(getEgressSnapshot().exitIp)
+  if (initialIdentity) seen.add(initialIdentity)
 
   const stoppedWith = (outcome: RotationOutcome, probe: ProbeState | undefined): RoundResult => ({
     ok: false,
@@ -883,7 +969,8 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
         stopped: true,
       }
     }
-    if (LarpcodeSettings.resolved().egress === "direct") {
+    const currentSettings = LarpcodeSettings.resolved()
+    if (currentSettings.egress === "direct") {
       const outcome: AutoRotateOutcome = {
         status: "failed",
         mode: "direct",
@@ -897,8 +984,22 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
       }
       return { ok: false, outcome, probe: lastProbe, tries, stopped: true }
     }
+    if (currentSettings.egress !== mode || getEgressSnapshot().mode !== mode) {
+      const outcome: AutoRotateOutcome = {
+        status: "failed",
+        mode,
+        ip_before: lastOutcome?.ip_before ?? null,
+        ip_after: null,
+        steps: [],
+        step: "mode",
+        error: `Egress changed to ${currentSettings.egress} while rotating ${mode}.`,
+        ...(lastProbe ? { probe: lastProbe } : {}),
+        tries,
+      }
+      return { ok: false, outcome, probe: lastProbe, tries, stopped: true }
+    }
     tries += 1
-    const outcome = await safeRotate()
+    const outcome = await safeRotate(mode)
     if (gen !== state.generation) {
       return {
         ok: false,
@@ -909,13 +1010,26 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
       }
     }
     lastOutcome = outcome
+    const beforeIdentity = canonicalEgressIdentity(outcome.ip_before)
+    if (beforeIdentity) seen.add(beforeIdentity)
     if (outcome.status === "failed") {
       if (outcome.step === "rate-limit" || outcome.retryAfterMs !== undefined) {
         const result: AutoRotateOutcome = { ...outcome, ...(lastProbe ? { probe: lastProbe } : {}), tries }
         return { ok: false, outcome: result, probe: lastProbe, tries, rateLimited: true }
       }
-      if (outcome.step === "mode") {
+      if (outcome.step === "mode" || outcome.step === "cancelled") {
         return stoppedWith(outcome, lastProbe)
+      }
+      if (outcome.step === "same-ip" || outcome.step === "burned") {
+        const result: AutoRotateOutcome = { ...outcome, ...(lastProbe ? { probe: lastProbe } : {}), tries }
+        return {
+          ok: false,
+          outcome: result,
+          probe: lastProbe,
+          tries,
+          paused: true,
+          pauseMs: timing.streakPauseMs,
+        }
       }
       fails += 1
       limitStreak = 0
@@ -926,6 +1040,8 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
     }
     if (outcome.status === "same_ip") {
       // The exit address did not change, so there is nothing new to probe.
+      const sameIdentity = canonicalEgressIdentity(outcome.ip_after ?? outcome.ip_before)
+      if (sameIdentity) seen.add(sameIdentity)
       fails += 1
       limitStreak = 0
       if (routeIsSpent(fails, limitStreak, autoRoute)) break
@@ -935,6 +1051,19 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
     }
 
     const ip = outcome.ip_after ?? getEgressSnapshot().exitIp ?? ""
+    const identity = canonicalEgressIdentity(ip)
+    if (identity && (seen.has(identity) || isBurnedIp(identity))) {
+      // A fresh-looking rotation that still lands in a spent /64 (or reuses an
+      // address from this round) must not be probed; move on instead.
+      seen.add(identity)
+      fails += 1
+      limitStreak = 0
+      if (routeIsSpent(fails, limitStreak, autoRoute)) break
+      const paused = await pauseBeforeNext(outcome)
+      if (paused) return paused
+      continue
+    }
+    if (identity) seen.add(identity)
     let probe = await probeState(ctx, model, gen, ip)
     if (gen !== state.generation || probe.state === "stopped") return stoppedWith(outcome, "stopped")
     if (probe.state === "limit" && (await waitForShortReset(probe.backAt, gen))) {
@@ -950,13 +1079,17 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
       return { ok: true, outcome: { ...outcome, probe: "ok", tries }, probe: "ok", tries }
     }
     if (verdict === "unknown") {
-      if (LarpcodeSettings.resolved().egress === "direct") {
+      const latest = LarpcodeSettings.resolved()
+      if (latest.egress !== mode || getEgressSnapshot().mode !== mode) {
         const direct: AutoRotateOutcome = {
           ...outcome,
           status: "failed",
-          mode: "direct",
+          mode: latest.egress,
           step: "mode",
-          error: "Direct mode has no tunnel to rotate.",
+          error:
+            latest.egress === "direct"
+              ? "Direct mode has no tunnel to rotate."
+              : `Egress changed to ${latest.egress} while rotating ${mode}.`,
           probe: "unknown",
           tries,
         }
@@ -964,6 +1097,7 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
       }
       return { ok: true, outcome: { ...outcome, probe: "unknown", tries }, probe: "unknown", tries }
     }
+    if (verdict === "limit") burnEgressIp(ip, "quota limit", mode)
     limitStreak += 1
     fails = 0
     if (routeIsSpent(fails, limitStreak, autoRoute)) break
@@ -976,7 +1110,7 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number): Promise<RoundR
     lastOutcome ??
     {
       status: "failed",
-      mode: LarpcodeSettings.resolved().egress,
+      mode,
       ip_before: null,
       ip_after: null,
       steps: [],
@@ -1020,7 +1154,7 @@ function pruneReady(current: number): void {
   }
 }
 
-function settlePending(outcome: AutoRotateOutcome | undefined): void {
+function settlePending(outcome: AutoRotateOutcome | undefined, mode?: RotationMode): void {
   if (state.pending.size === 0) return
   const waiters = [...state.pending.values()]
   state.pending.clear()
@@ -1028,8 +1162,14 @@ function settlePending(outcome: AutoRotateOutcome | undefined): void {
   for (const waiter of waiters) {
     if (waiter.settled) continue
     waiter.settled = true
-    if (outcome) state.ready.set(waiter.sessionID, { outcome, at })
-    waiter.resolve(outcome)
+    // Never hand a different tunnel's outcome to a waiter: that would resume
+    // the chat under the wrong egress mode.
+    if (outcome && (mode === undefined || waiter.mode === mode)) {
+      state.ready.set(waiter.sessionID, { outcome, mode: waiter.mode, at })
+      waiter.resolve(outcome)
+    } else {
+      waiter.resolve(undefined)
+    }
   }
   pruneReady(at)
 }
@@ -1046,12 +1186,40 @@ function abandonWaiter(sessionID: string): void {
   state.ready.delete(sessionID)
 }
 
-function createWaiter(sessionID: string): Waiter {
+function createWaiter(sessionID: string, mode: RotationMode): Waiter {
   let resolve!: (outcome: AutoRotateOutcome | undefined) => void
   const promise = new Promise<AutoRotateOutcome | undefined>((res) => {
     resolve = res
   })
-  return { sessionID, createdAt: Date.now(), promise, resolve, settled: false }
+  return { sessionID, mode, createdAt: Date.now(), promise, resolve, settled: false }
+}
+
+/** Bound how long a retry hook can block on a rotation so a session never stays WORKING forever. */
+function waitForWaiter(waiter: Waiter): Promise<AutoRotateOutcome | undefined> {
+  const max = Math.max(1, timing.waiterWaitMs)
+  return new Promise((resolve) => {
+    let done = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (outcome: AutoRotateOutcome | undefined) => {
+      if (done) return
+      done = true
+      if (timer !== undefined) clearTimeout(timer)
+      // A timed-out retry hook must not leave its waiter pending: the session
+      // has already failed and gone idle, so a stale waiter would keep the
+      // controller rotating and retrying with nobody left to resume.
+      if (state.pending.get(waiter.sessionID) === waiter) {
+        state.pending.delete(waiter.sessionID)
+        if (!waiter.settled) {
+          waiter.settled = true
+          waiter.resolve(undefined)
+        }
+      }
+      resolve(outcome)
+    }
+    timer = setTimeout(() => finish(undefined), max)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    waiter.promise.then(finish)
+  })
 }
 
 function prunePending(current: number): void {
@@ -1094,6 +1262,11 @@ async function waitForRetry(gen: number): Promise<"done" | "empty" | "cancelled"
 }
 
 async function runController(ctx: ProbeContext, gen: number): Promise<void> {
+  if (controllerFailure) {
+    const message = controllerFailure
+    controllerFailure = undefined
+    throw new Error(message)
+  }
   while (gen === state.generation && hasWork()) {
     let shouldRun = false
     while (gen === state.generation && hasWork()) {
@@ -1136,28 +1309,37 @@ async function runController(ctx: ProbeContext, gen: number): Promise<void> {
     }
     if (!shouldRun || gen !== state.generation) return
 
+    // Re-check at round start: a Direct or mismatched snapshot must never
+    // start or rotate a tunnel, and waiters must not stay unresolved.
+    const mode = rotationMode(LarpcodeSettings.resolved(), getEgressSnapshot())
+    if (!mode) {
+      state.rotationRequested = false
+      settlePending(undefined)
+      return
+    }
+
     state.rotationRequested = false
     state.last = Date.now()
     state.streak += 1
     state.roundActive = true
     let result: RoundResult
     try {
-      result = await rotateUntilAnswer(ctx, gen)
+      result = await rotateUntilAnswer(ctx, gen, mode)
     } finally {
       state.roundActive = false
     }
     if (gen !== state.generation) return
     if (result.ok) {
       state.retries = 0
-      settlePending(result.outcome)
+      settlePending(result.outcome, mode)
       return
     }
-    if (result.rateLimited) {
+    if (result.rateLimited || result.paused) {
       state.rotationRequested = false
       state.retries = 0
-      noteCooldown(result.outcome?.mode ?? LarpcodeSettings.resolved().egress, result.outcome?.retryAfterMs)
+      noteCooldown(result.outcome?.mode ?? mode, result.outcome?.retryAfterMs ?? result.pauseMs)
     }
-    const retry = !result.rateLimited && shouldRetryRotation(result, hasPending(), state.retries)
+    const retry = !result.rateLimited && !result.paused && shouldRetryRotation(result, hasPending(), state.retries)
     if (retry) {
       state.retries += 1
       console.warn("[larpcode-auto-rotate] no working address yet; waiting chats stay paused, trying again in 3 minutes")
@@ -1170,12 +1352,12 @@ async function runController(ctx: ProbeContext, gen: number): Promise<void> {
       }
       if (waited === "cancelled") return
       if (waited === "empty") {
-        settlePending(result.outcome)
+        settlePending(result.outcome, mode)
         return
       }
       continue
     }
-    settlePending(result.outcome)
+    settlePending(result.outcome, mode)
     return
   }
 }
@@ -1186,6 +1368,12 @@ function ensureController(ctx: ProbeContext): void {
   const run = runController(ctx, gen)
     .catch((error: unknown) => {
       console.warn(`[larpcode-auto-rotate] controller failed: ${String(error)}`)
+      if (gen !== state.generation) return
+      // Never leave chats waiting on a controller that is gone: release them
+      // so their retry hooks fall through to the original provider error.
+      state.rotationRequested = false
+      state.retries = 0
+      settlePending(undefined)
     })
     .finally(() => {
       if (state.controller === run) state.controller = undefined
@@ -1199,22 +1387,36 @@ function requestRotation(
   sessionID: string,
   model: Model.Ref | undefined,
   resume: boolean,
+  mode: RotationMode,
 ): void {
   const current = Date.now()
   pruneReady(current)
   pruneProbeDone(current)
   prunePending(current)
   if (model) state.probeModel = model
+  const live = rotationMode(LarpcodeSettings.resolved(), getEgressSnapshot(), {
+    allowRotating: state.roundActive,
+  })
+  if (live !== mode) {
+    // A Direct request, a settings/snapshot mismatch, or a non-ready tunnel
+    // must not start or rotate anything, and must not leave a stale waiter
+    // that a retry hook could resume from.
+    abandonWaiter(sessionID)
+    return
+  }
   if (inCooldown(current)) {
-    // Do not queue another doomed rotation or leave the chat waiting while a
+    // Do not queue another doomed rotation or leave chats waiting while a
     // WARP registration backoff or hourly cap is active.
     state.rotationRequested = false
+    settlePending(undefined)
     return
   }
   if (resume && sessionID) {
+    const existing = state.pending.get(sessionID)
+    if (existing && existing.mode !== mode) abandonWaiter(sessionID)
     if (!state.pending.has(sessionID)) {
       state.ready.delete(sessionID)
-      state.pending.set(sessionID, createWaiter(sessionID))
+      state.pending.set(sessionID, createWaiter(sessionID, mode))
     }
   }
   // Coalesce triggers that arrive while a rotation round or retry wait is
@@ -1256,6 +1458,7 @@ const QUOTA_BODY = /FreeUsageLimitError/
 export type AutoRotateTestOverrides = {
   readonly timing?: Partial<AutoRotateTiming>
   readonly rotate?: () => Promise<RotationOutcome>
+  readonly failController?: string
 }
 
 function clearAutoRotateState(): void {
@@ -1272,6 +1475,7 @@ function clearAutoRotateState(): void {
   state.cooldownMode = undefined
   state.controller = undefined
   state.probeModel = undefined
+  controllerFailure = undefined
   const waiters = [...state.pending.values()]
   state.pending.clear()
   for (const waiter of waiters) {
@@ -1301,6 +1505,7 @@ export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}
   clearAutoRotateState()
   timing = { ...DEFAULT_TIMING, ...overrides.timing }
   rotateOverride = overrides.rotate
+  controllerFailure = overrides.failController
 }
 
 export const Plugin = define({
@@ -1319,7 +1524,21 @@ export const Plugin = define({
 
         const settings = LarpcodeSettings.resolved()
         if (!settings.autoRotate) return
-        if (settings.egress === "direct") return
+        const snapshot = getEgressSnapshot()
+        const mode = rotationMode(settings, snapshot, { allowRotating: state.roundActive })
+        if (!mode) {
+          // Direct mode, a settings/snapshot mismatch, or a failed/off tunnel:
+          // never burn the current IP or start/rotate a tunnel from here.
+          abandonWaiter(sessionID)
+          return
+        }
+        const decision = decideRoute(snapshot.mode, event.request.url, snapshot)
+        if (decision.route !== mode || decision.reason === "not-ready") {
+          // The request actually left Direct (NO_PROXY, loopback/private, or
+          // a non-Tor host), so rotating the tunnel would burn the wrong mode.
+          abandonWaiter(sessionID)
+          return
+        }
 
         burnCurrentEgressIp("quota limit")
         requestRotation(
@@ -1327,6 +1546,7 @@ export const Plugin = define({
           sessionID,
           (event as { readonly model?: Model.Ref }).model,
           settings.resumeAfterRotation,
+          mode,
         )
       }).pipe(Effect.catch(() => Effect.void))
 
@@ -1343,18 +1563,42 @@ export const Plugin = define({
           abandonWaiter(sessionID)
           return
         }
+        const snapshot = getEgressSnapshot()
+        if (snapshot.mode !== settings.egress) {
+          abandonWaiter(sessionID)
+          return
+        }
         const waiter = state.pending.get(sessionID)
         if (waiter) {
-          const outcome = yield* Effect.promise(() => waiter.promise)
+          if (waiter.mode !== settings.egress) {
+            abandonWaiter(sessionID)
+            return
+          }
+          const outcome = yield* Effect.promise(() => waitForWaiter(waiter))
           const ready = state.ready.get(sessionID)
           if (ready && ready.outcome === outcome) state.ready.delete(sessionID)
           if (!outcome) return
-          const decision = resumeDecision(event.error.type, outcome, settings)
+          const latest = LarpcodeSettings.resolved()
+          const live = getEgressSnapshot()
+          if (!latest.resumeAfterRotation || latest.egress !== waiter.mode || live.mode !== waiter.mode) {
+            abandonWaiter(sessionID)
+            return
+          }
+          const decision = resumeDecision(event.error.type, outcome, latest)
           if (decision) event.decision = decision
+          return
+        }
+        const mode = rotationMode(settings, snapshot)
+        if (!mode) {
+          abandonWaiter(sessionID)
           return
         }
         const ready = state.ready.get(sessionID)
         if (!ready) return
+        if (ready.mode !== mode) {
+          state.ready.delete(sessionID)
+          return
+        }
         state.ready.delete(sessionID)
         const decision = resumeDecision(event.error.type, ready.outcome, settings)
         if (decision) event.decision = decision

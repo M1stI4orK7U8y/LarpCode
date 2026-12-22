@@ -32,6 +32,7 @@ import {
   recordRotation,
   rotationHistory,
 } from "@opencode/util/larpcode-egress-history"
+import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
 import {
   decideRoute,
   installGlobalEgressFetch,
@@ -124,10 +125,48 @@ let started = false
 let activeWarp: WarpTunnel | undefined
 let activeTor: TorTunnel | undefined
 let queue: Promise<unknown> = Promise.resolve()
+type OperationToken = {
+  readonly preempt: number
+  cancelled: boolean
+  tunnelSeq: number
+  readonly cancel: () => void
+  readonly cancelledPromise: Promise<void>
+}
+let preemptGeneration = 0
+let tunnelRequests = 0
+let activeToken: OperationToken | undefined
+let activeRun: Promise<unknown> | undefined
+const operationTokens = new Set<OperationToken>()
 let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
 let watchdogMode: EgressMode | undefined
 let watchdogRunning = false
+
+/** Bounds for real WARP child operations so startup/rotation cannot hang forever. */
+const WARP_ENDPOINT_ATTEMPTS = 2
+/** Give a cancelled WARP operation a moment to unwind before Direct stops tunnels. */
+const PREEMPT_GRACE_MS = 150
+
+const defaultOperations = {
+  setupWarp,
+  stopWarp,
+  rotateWarp,
+  waitForWarpTrace,
+  setupTor,
+  stopTor,
+  rotateTor,
+  probeTorExit,
+}
+
+type EgressOperations = typeof defaultOperations
+
+let operations: EgressOperations = { ...defaultOperations }
+
+export type EgressTestOverrides = Partial<EgressOperations>
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 export const WATCHDOG_INTERVAL_MS = 15_000
 export const WATCHDOG_FAILURE_THRESHOLD = 3
@@ -145,13 +184,130 @@ export function egressOwner(): string {
   return ownerValue
 }
 
-function enqueue<T>(task: () => Promise<T>): Promise<T> {
-  const next = queue.then(task, task)
-  queue = next.then(
+function createOperationToken(preempt: number): OperationToken {
+  let cancel!: () => void
+  const cancelledPromise = new Promise<void>((resolve) => {
+    cancel = resolve
+  })
+  return { preempt, cancelled: false, tunnelSeq: tunnelRequests, cancel, cancelledPromise }
+}
+
+/** Record that this operation is about to start or rotate a tunnel. */
+function markTunnelOperation(token: OperationToken): void {
+  tunnelRequests += 1
+  token.tunnelSeq = tunnelRequests
+}
+
+/**
+ * A cancelled operation's late cleanup must not stop a tunnel that a newer
+ * WARP/Tor operation has since started. Direct preemption does not count as a
+ * new tunnel request, so leftover children still get stopped when no newer
+ * tunnel operation exists.
+ */
+function supersededTunnelCleanup(token: OperationToken): boolean {
+  return token.tunnelSeq !== tunnelRequests
+}
+
+function cancelOperationTokens(): void {
+  for (const token of operationTokens) {
+    token.cancelled = true
+    token.cancel()
+  }
+}
+
+function enqueue<T>(task: (token: OperationToken) => Promise<T>, skipped: () => T): Promise<T> {
+  const token = createOperationToken(preemptGeneration)
+  operationTokens.add(token)
+  const run = async (): Promise<T> => {
+    if (token.cancelled || token.preempt !== preemptGeneration) {
+      token.cancelled = true
+      return skipped()
+    }
+    activeToken = token
+    const taskPromise = task(token)
+    activeRun = taskPromise
+    try {
+      return await taskPromise
+    } finally {
+      if (activeToken === token) activeToken = undefined
+      if (activeRun === taskPromise) activeRun = undefined
+    }
+  }
+  const next = queue.then(run, run)
+  const settled = next.finally(() => {
+    operationTokens.delete(token)
+  })
+  queue = settled.then(
     () => undefined,
     () => undefined,
   )
-  return next
+  return Promise.race([settled, token.cancelledPromise.then(() => skipped())])
+}
+
+/**
+ * Cancel anything in flight and run a Direct switch immediately instead of
+ * waiting behind a WARP startup/rotation that may take a long time (or hang).
+ * The cancelled task is expected to unwind on its own; its state writes are
+ * guarded by its token so it cannot overwrite the Direct snapshot.
+ */
+function enqueuePreempting<T>(task: (token: OperationToken) => Promise<T>, skipped: () => T): Promise<T> {
+  preemptGeneration += 1
+  cancelOperationTokens()
+  const previous = activeRun
+  const token = createOperationToken(preemptGeneration)
+  operationTokens.add(token)
+  const run = async (): Promise<T> => {
+    if (token.cancelled || token.preempt !== preemptGeneration) {
+      token.cancelled = true
+      return skipped()
+    }
+    if (previous) {
+      await Promise.race([
+        previous.then(
+          () => undefined,
+          () => undefined,
+        ),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, PREEMPT_GRACE_MS)
+          ;(timer as unknown as { unref?: () => void }).unref?.()
+        }),
+      ])
+    }
+    if (token.cancelled || token.preempt !== preemptGeneration) {
+      token.cancelled = true
+      return skipped()
+    }
+    activeToken = token
+    const taskPromise = task(token)
+    activeRun = taskPromise
+    try {
+      return await taskPromise
+    } finally {
+      if (activeToken === token) activeToken = undefined
+      if (activeRun === taskPromise) activeRun = undefined
+    }
+  }
+  const next = run()
+  const settled = next.finally(() => {
+    operationTokens.delete(token)
+  })
+  queue = settled.then(
+    () => undefined,
+    () => undefined,
+  )
+  return settled
+}
+
+function isCancelled(token: OperationToken): boolean {
+  return token.cancelled || token.preempt !== preemptGeneration
+}
+
+function cancelledOperation(mode: EgressMode): EgressOperationResult {
+  return {
+    ok: false,
+    state: getEgressState(),
+    error: `mode: ${badge(mode)} operation was cancelled because egress switched to Direct.`,
+  }
 }
 
 function badge(mode: EgressMode): string {
@@ -181,13 +337,27 @@ function logRotation(entry: RotationHistoryEntry): void {
   }
 }
 
+/** Mark an exit IP (or IPv6 /64 prefix) as burned, for example after a quota refusal. */
+export function burnEgressIp(
+  ip: string | undefined | null,
+  reason = "quota limit",
+  mode?: EgressMode,
+): string | undefined {
+  if (!ip) return undefined
+  const identity = canonicalEgressIdentity(ip) || ip.trim()
+  if (!identity) return undefined
+  const current = getEgressSnapshot()
+  const burnMode = mode ?? (current.mode === "direct" ? undefined : current.mode)
+  burnIp(identity, reason, burnMode)
+  markIpBurned(identity)
+  return identity
+}
+
 /** Mark the current verified exit IP as burned (for example after a quota refusal). */
 export function burnCurrentEgressIp(reason = "quota limit"): string | undefined {
   const current = getEgressSnapshot()
   if (current.mode === "direct" || !current.exitIp) return undefined
-  burnIp(current.exitIp, reason, current.mode)
-  markIpBurned(current.exitIp)
-  return current.exitIp
+  return burnEgressIp(current.exitIp, reason, current.mode)
 }
 
 export function getRotationHistory(limit = 20) {
@@ -428,18 +598,59 @@ async function stopActive(): Promise<void> {
   const owner = egressOwner()
   activeWarp = undefined
   activeTor = undefined
-  await stopWarp(owner)
-  await stopTor(owner)
+  const errors: string[] = []
+  try {
+    await operations.stopWarp(owner)
+  } catch (error) {
+    errors.push(`WARP stop failed: ${errorMessage(error)}`)
+  }
+  try {
+    await operations.stopTor(owner)
+  } catch (error) {
+    errors.push(`Tor stop failed: ${errorMessage(error)}`)
+  }
+  if (errors.length > 0) throw new Error(errors.join("; "))
 }
 
-async function applyModeLocked(mode: EgressMode, options: { keepRotation?: boolean } = {}): Promise<EgressOperationResult> {
+function failedOperation(
+  mode: EgressMode,
+  step: string,
+  error: string,
+  carried: ReturnType<typeof historyFields>,
+): EgressOperationResult {
+  setEgressSnapshot({
+    mode,
+    phase: "failed",
+    step,
+    error,
+    retryable: true,
+    installing: undefined,
+    ...carried,
+  })
+  writeDiag(`[egress] ${mode} ${step} failed: ${error}`)
+  return { ok: false, state: getEgressState(), error: `${step}: ${error}` }
+}
+
+async function applyModeLocked(
+  mode: EgressMode,
+  token: OperationToken,
+  options: { keepRotation?: boolean } = {},
+): Promise<EgressOperationResult> {
   const previous = getEgressSnapshot()
   const carried = historyFields(previous)
-  await stopActive()
+  if (isCancelled(token)) return cancelledOperation(mode)
+  try {
+    await stopActive()
+  } catch (error) {
+    if (isCancelled(token)) return cancelledOperation(mode)
+    return failedOperation(mode, "stop", errorMessage(error), carried)
+  }
+  if (isCancelled(token)) return cancelledOperation(mode)
   if (mode === "direct") {
     setEgressSnapshot({ mode: "direct", phase: "off", ...carried })
     return { ok: true, state: getEgressState() }
   }
+  markTunnelOperation(token)
   if (mode === "warp") {
     setEgressSnapshot({
       mode: "warp",
@@ -449,8 +660,13 @@ async function applyModeLocked(mode: EgressMode, options: { keepRotation?: boole
       installing: undefined,
       ...carried,
     })
-    const result = await enqueueFreeSetupWarp(carried)
-    return result
+    try {
+      return await enqueueFreeSetupWarp(carried, token)
+    } catch (error) {
+      if (isCancelled(token)) return cancelledOperation("warp")
+      activeWarp = undefined
+      return failedOperation("warp", "startup", errorMessage(error), carried)
+    }
   }
   setEgressSnapshot({
     mode: "tor",
@@ -460,64 +676,101 @@ async function applyModeLocked(mode: EgressMode, options: { keepRotation?: boole
     installing: undefined,
     ...carried,
   })
-  const outcome = await setupTor({
-    owner: egressOwner(),
-    log: (line) => writeDiag(line),
-    onInstalling: (info) => {
-      updateEgressSnapshot((current) => ({
-        ...current,
-        installing: info,
-        step: info ? `Installing ${info.name} ${info.version}` : current.step,
-      }))
-    },
-  })
-  if (!outcome.ok) {
-    activeTor = undefined
+  try {
+    const outcome = await operations.setupTor({
+      owner: egressOwner(),
+      log: (line) => writeDiag(line),
+      onInstalling: (info) => {
+        if (isCancelled(token)) return
+        updateEgressSnapshot((current) => ({
+          ...current,
+          installing: info,
+          step: info ? `Installing ${info.name} ${info.version}` : current.step,
+        }))
+      },
+    })
+    if (isCancelled(token)) {
+      if (supersededTunnelCleanup(token)) return cancelledOperation("tor")
+      if (outcome.ok) {
+        try {
+          await operations.stopTor(egressOwner())
+        } catch {
+          /* cancelled startup cleanup is best effort */
+        }
+      }
+      activeTor = undefined
+      return cancelledOperation("tor")
+    }
+    if (!outcome.ok) {
+      activeTor = undefined
+      setEgressSnapshot({
+        mode: "tor",
+        phase: "failed",
+        step: outcome.step,
+        error: outcome.error,
+        retryable: true,
+        installing: undefined,
+        ...carried,
+      })
+      return { ok: false, state: getEgressState(), error: `${outcome.step}: ${outcome.error}` }
+    }
+    activeTor = outcome.tunnel
     setEgressSnapshot({
       mode: "tor",
-      phase: "failed",
-      step: outcome.step,
-      error: outcome.error,
-      retryable: true,
+      phase: "ready",
+      tor: {
+        socksUrl: outcome.tunnel.socksUrl,
+        httpUrl: outcome.tunnel.httpUrl,
+        httpPort: outcome.tunnel.httpPort,
+        controlPort: outcome.tunnel.controlPort,
+        exitIp: outcome.tunnel.exitIp,
+      },
+      exitIp: outcome.tunnel.exitIp,
+      verifiedAt: Date.now(),
+      step: undefined,
+      error: undefined,
+      retryable: undefined,
       installing: undefined,
       ...carried,
     })
-    return { ok: false, state: getEgressState(), error: `${outcome.step}: ${outcome.error}` }
+    return { ok: true, state: getEgressState() }
+  } catch (error) {
+    if (isCancelled(token)) return cancelledOperation("tor")
+    activeTor = undefined
+    return failedOperation("tor", "startup", errorMessage(error), carried)
   }
-  activeTor = outcome.tunnel
-  setEgressSnapshot({
-    mode: "tor",
-    phase: "ready",
-    tor: {
-      socksUrl: outcome.tunnel.socksUrl,
-      httpUrl: outcome.tunnel.httpUrl,
-      httpPort: outcome.tunnel.httpPort,
-      controlPort: outcome.tunnel.controlPort,
-      exitIp: outcome.tunnel.exitIp,
-    },
-    exitIp: outcome.tunnel.exitIp,
-    verifiedAt: Date.now(),
-    step: undefined,
-    error: undefined,
-    retryable: undefined,
-    installing: undefined,
-    ...carried,
-  })
-  return { ok: true, state: getEgressState() }
 }
 
-async function enqueueFreeSetupWarp(carried: ReturnType<typeof historyFields>): Promise<EgressOperationResult> {
-  const outcome = await setupWarp({
+async function enqueueFreeSetupWarp(
+  carried: ReturnType<typeof historyFields>,
+  token: OperationToken,
+): Promise<EgressOperationResult> {
+  const outcome = await operations.setupWarp({
     owner: egressOwner(),
     log: (line) => writeDiag(line),
     onInstalling: (info) => {
+      if (isCancelled(token)) return
       updateEgressSnapshot((current) => ({
         ...current,
         installing: info,
         step: info ? `Installing ${info.name} ${info.version}` : current.step,
       }))
     },
+    cancelled: () => isCancelled(token),
+    maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
   })
+  if (isCancelled(token) || (!outcome.ok && outcome.step === "cancelled")) {
+    if (supersededTunnelCleanup(token)) return cancelledOperation("warp")
+    if (outcome.ok) {
+      try {
+        await operations.stopWarp(egressOwner())
+      } catch {
+        /* cancelled startup cleanup is best effort */
+      }
+    }
+    activeWarp = undefined
+    return cancelledOperation("warp")
+  }
   if (!outcome.ok) {
     activeWarp = undefined
     setEgressSnapshot({
@@ -677,9 +930,18 @@ export async function startEgressService(): Promise<PublicEgressState> {
     step: mode === "warp" ? "Starting WARP" : "Starting Tor",
     error: `Waiting for ${badge(mode)} to become ready`,
   })
-  void enqueue(() => applyModeLocked(mode)).catch((error: unknown) => {
-    writeDiag(`[egress] startup failed: ${error instanceof Error ? error.message : String(error)}`)
-    updateEgressSnapshot({ phase: "failed", step: "startup", error: String(error), retryable: true })
+  void enqueue(
+    (token) => applyModeLocked(mode, token),
+    () => cancelledOperation(mode),
+  ).catch((error: unknown) => {
+    writeDiag(`[egress] startup failed: ${errorMessage(error)}`)
+    updateEgressSnapshot({
+      phase: "failed",
+      step: "startup",
+      error: errorMessage(error),
+      retryable: true,
+      installing: undefined,
+    })
   })
   return getEgressState()
 }
@@ -689,131 +951,216 @@ export async function applyEgressMode(
   options: { force?: boolean } = {},
 ): Promise<EgressOperationResult> {
   started = true
-  return enqueue(async () => {
-    const current = getEgressSnapshot()
-    if (!options.force && current.mode === mode && (mode === "direct" || current.phase === "ready" || current.phase === "active")) {
-      return { ok: true, state: getEgressState() }
+  const task = async (token: OperationToken): Promise<EgressOperationResult> => {
+    if (isCancelled(token)) return cancelledOperation(mode)
+    try {
+      const current = getEgressSnapshot()
+      if (!options.force && current.mode === mode && (mode === "direct" || current.phase === "ready" || current.phase === "active")) {
+        return { ok: true, state: getEgressState() }
+      }
+      writeDiag(`[egress] apply mode=${mode}`)
+      return await applyModeLocked(mode, token)
+    } catch (error) {
+      if (isCancelled(token)) return cancelledOperation(mode)
+      return failedOperation(mode, "apply", errorMessage(error), historyFields(getEgressSnapshot()))
     }
-    writeDiag(`[egress] apply mode=${mode}`)
-    return applyModeLocked(mode)
-  })
+  }
+  if (mode === "direct") {
+    return enqueuePreempting(task, () => cancelledOperation(mode))
+  }
+  return enqueue(task, () => cancelledOperation(mode))
 }
 
 export async function setupEgress(): Promise<EgressOperationResult> {
   started = true
-  return enqueue(async () => {
-    const mode = LarpcodeSettings.resolved().egress
-    if (mode === "direct") {
-      return { ok: false, state: getEgressState(), error: "Select Cloudflare WARP or Tor first." }
-    }
-    return applyModeLocked(mode)
-  })
+  let fallbackMode: EgressMode = getEgressSnapshot().mode
+  return enqueue(
+    async (token) => {
+      let mode: EgressMode = getEgressSnapshot().mode
+      try {
+        mode = LarpcodeSettings.resolved().egress
+        fallbackMode = mode
+        if (isCancelled(token)) return cancelledOperation(mode)
+        if (mode === "direct") {
+          return { ok: false, state: getEgressState(), error: "Select Cloudflare WARP or Tor first." }
+        }
+        return await applyModeLocked(mode, token)
+      } catch (error) {
+        if (isCancelled(token)) return cancelledOperation(mode)
+        return failedOperation(mode, "setup", errorMessage(error), historyFields(getEgressSnapshot()))
+      }
+    },
+    () => cancelledOperation(fallbackMode),
+  )
 }
 
 export async function stopEgress(): Promise<EgressOperationResult> {
   started = true
-  return enqueue(async () => {
-    const current = getEgressSnapshot()
-    const mode = current.mode
-    const carried = historyFields(current)
-    await stopActive()
-    if (mode === "direct") {
-      setEgressSnapshot({ mode: "direct", phase: "off", ...carried })
+  let fallbackMode: EgressMode = getEgressSnapshot().mode
+  return enqueue(
+    async (token) => {
+      const current = getEgressSnapshot()
+      const mode = current.mode
+      fallbackMode = mode
+      if (isCancelled(token)) return cancelledOperation(mode)
+      const carried = historyFields(current)
+      try {
+        await stopActive()
+      } catch (error) {
+        if (isCancelled(token)) return cancelledOperation(mode)
+        const message = errorMessage(error)
+        writeDiag(`[egress] stop failed mode=${mode}: ${message}`)
+        setEgressSnapshot({
+          mode,
+          phase: "failed",
+          step: "stop",
+          error: message,
+          retryable: true,
+          installing: undefined,
+          ...carried,
+        })
+        return { ok: false, state: getEgressState(), error: `stop: ${message}` }
+      }
+      if (isCancelled(token)) return cancelledOperation(mode)
+      if (mode === "direct") {
+        setEgressSnapshot({ mode: "direct", phase: "off", ...carried })
+        return { ok: true, state: getEgressState() }
+      }
+      const label = badge(mode)
+      setEgressSnapshot({
+        mode,
+        phase: "failed",
+        step: "Stopped",
+        error: `${label} is stopped. Open Network settings to start it or switch to Direct.`,
+        retryable: true,
+        ...carried,
+      })
       return { ok: true, state: getEgressState() }
-    }
-    const label = badge(mode)
-    setEgressSnapshot({
-      mode,
-      phase: "failed",
-      step: "Stopped",
-      error: `${label} is stopped. Open Network settings to start it or switch to Direct.`,
-      retryable: true,
-      ...carried,
-    })
-    return { ok: true, state: getEgressState() }
-  })
+    },
+    () => cancelledOperation(fallbackMode),
+  )
 }
 
 export async function testEgress(target?: string): Promise<EgressOperationResult> {
   started = true
-  return enqueue(async () => {
-    const current = getEgressSnapshot()
-    if (current.mode === "direct") {
-      const probe = target ? await probeTarget(target) : undefined
-      if (probe && !probe.ok) {
-        return { ok: false, state: getEgressState(), error: probe.error, probe }
-      }
-      return { ok: true, state: getEgressState(), ...(probe ? { probe } : {}) }
-    }
-    if (current.mode === "warp") {
-      const httpUrl = activeWarp?.httpUrl ?? current.warp?.httpUrl
-      if (!httpUrl) {
-        return { ok: false, state: getEgressState(), error: "WARP is not running." }
-      }
-      const trace = await waitForWarpTrace(httpUrl, 10_000)
-      if (!trace.ok) {
-        activeWarp = undefined
-        await stopWarp(egressOwner())
+  let fallbackMode: EgressMode = getEgressSnapshot().mode
+  return enqueue(
+    async (token) => {
+      const initial = getEgressSnapshot()
+      fallbackMode = initial.mode
+      if (isCancelled(token)) return cancelledOperation(initial.mode)
+      try {
+        const current = getEgressSnapshot()
+        if (current.mode === "direct") {
+          const probe = target ? await probeTarget(target) : undefined
+          if (isCancelled(token)) return cancelledOperation("direct")
+          if (probe && !probe.ok) {
+            return { ok: false, state: getEgressState(), error: probe.error, probe }
+          }
+          return { ok: true, state: getEgressState(), ...(probe ? { probe } : {}) }
+        }
+        if (current.mode === "warp") {
+          const httpUrl = activeWarp?.httpUrl ?? current.warp?.httpUrl
+          if (!httpUrl) {
+            return { ok: false, state: getEgressState(), error: "WARP is not running." }
+          }
+          const trace = await operations.waitForWarpTrace(httpUrl, 10_000)
+          if (isCancelled(token)) return cancelledOperation("warp")
+          if (!trace.ok) {
+            activeWarp = undefined
+            try {
+              await operations.stopWarp(egressOwner())
+            } catch (error) {
+              writeDiag(`[egress] test stop WARP failed: ${errorMessage(error)}`)
+            }
+            if (isCancelled(token)) return cancelledOperation("warp")
+            setEgressSnapshot({
+              mode: "warp",
+              phase: "failed",
+              step: "test",
+              error: trace.error,
+              retryable: true,
+              ...historyFields(current),
+            })
+            return { ok: false, state: getEgressState(), error: trace.error }
+          }
+          const updated = updateEgressSnapshot({
+            ...current,
+            phase: current.phase === "active" ? "active" : "ready",
+            step: undefined,
+            error: undefined,
+            exitIp: trace.ip,
+            verifiedAt: Date.now(),
+            warp: current.warp ? { ...current.warp, exitIp: trace.ip } : current.warp,
+          })
+          if (activeWarp) activeWarp = { ...activeWarp, exitIp: trace.ip }
+          const probe = target ? await probeTarget(target) : undefined
+          if (isCancelled(token)) return cancelledOperation("warp")
+          if (probe && !probe.ok) {
+            return { ok: false, state: publicEgressState(updated), error: probe.error, probe }
+          }
+          return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
+        }
+        const tor = activeTor ?? parseTorFromSnapshot(current)
+        if (!tor) {
+          return { ok: false, state: getEgressState(), error: "Tor is not running." }
+        }
+        const proof = await operations.probeTorExit(tor.socksPort)
+        if (isCancelled(token)) return cancelledOperation("tor")
+        if (!proof.ok) {
+          activeTor = undefined
+          try {
+            await operations.stopTor(egressOwner())
+          } catch (error) {
+            writeDiag(`[egress] test stop Tor failed: ${errorMessage(error)}`)
+          }
+          if (isCancelled(token)) return cancelledOperation("tor")
+          setEgressSnapshot({
+            mode: "tor",
+            phase: "failed",
+            step: "test",
+            error: proof.error,
+            retryable: true,
+            ...historyFields(current),
+          })
+          return { ok: false, state: getEgressState(), error: proof.error }
+        }
+        if (activeTor) activeTor = { ...activeTor, exitIp: proof.ip }
+        const updated = updateEgressSnapshot({
+          ...current,
+          phase: current.phase === "active" ? "active" : "ready",
+          step: undefined,
+          error: undefined,
+          exitIp: proof.ip,
+          verifiedAt: Date.now(),
+          tor: current.tor ? { ...current.tor, exitIp: proof.ip } : current.tor,
+        })
+        const probe = target ? await probeTarget(target) : undefined
+        if (isCancelled(token)) return cancelledOperation("tor")
+        if (probe && !probe.ok) {
+          return { ok: false, state: publicEgressState(updated), error: probe.error, probe }
+        }
+        return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
+      } catch (error) {
+        if (isCancelled(token)) return cancelledOperation(fallbackMode)
+        const message = errorMessage(error)
+        const latest = getEgressSnapshot()
+        const mode = latest.mode
+        writeDiag(`[egress] test failed mode=${mode}: ${message}`)
         setEgressSnapshot({
-          mode: "warp",
+          mode,
           phase: "failed",
           step: "test",
-          error: trace.error,
+          error: message,
           retryable: true,
-          ...historyFields(current),
+          installing: undefined,
+          ...historyFields(initial.mode === mode ? initial : latest),
         })
-        return { ok: false, state: getEgressState(), error: trace.error }
+        return { ok: false, state: getEgressState(), error: message }
       }
-      const updated = updateEgressSnapshot({
-        ...current,
-        phase: current.phase === "active" ? "active" : "ready",
-        step: undefined,
-        error: undefined,
-        exitIp: trace.ip,
-        verifiedAt: Date.now(),
-        warp: current.warp ? { ...current.warp, exitIp: trace.ip } : current.warp,
-      })
-      if (activeWarp) activeWarp = { ...activeWarp, exitIp: trace.ip }
-      const probe = target ? await probeTarget(target) : undefined
-      if (probe && !probe.ok) {
-        return { ok: false, state: publicEgressState(updated), error: probe.error, probe }
-      }
-      return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
-    }
-    const tor = activeTor ?? parseTorFromSnapshot(current)
-    if (!tor) {
-      return { ok: false, state: getEgressState(), error: "Tor is not running." }
-    }
-    const proof = await probeTorExit(tor.socksPort)
-    if (!proof.ok) {
-      activeTor = undefined
-      await stopTor(egressOwner())
-      setEgressSnapshot({
-        mode: "tor",
-        phase: "failed",
-        step: "test",
-        error: proof.error,
-        retryable: true,
-        ...historyFields(current),
-      })
-      return { ok: false, state: getEgressState(), error: proof.error }
-    }
-    if (activeTor) activeTor = { ...activeTor, exitIp: proof.ip }
-    const updated = updateEgressSnapshot({
-      ...current,
-      phase: current.phase === "active" ? "active" : "ready",
-      step: undefined,
-      error: undefined,
-      exitIp: proof.ip,
-      verifiedAt: Date.now(),
-      tor: current.tor ? { ...current.tor, exitIp: proof.ip } : current.tor,
-    })
-    const probe = target ? await probeTarget(target) : undefined
-    if (probe && !probe.ok) {
-      return { ok: false, state: publicEgressState(updated), error: probe.error, probe }
-    }
-    return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
-  })
+    },
+    () => cancelledOperation(fallbackMode),
+  )
 }
 
 function parseTorFromSnapshot(snapshot: EgressSnapshot):
@@ -881,71 +1228,105 @@ export async function rotateEgress(
   options: RotateEgressOptions = {},
 ): Promise<RotationOutcome> {
   started = true
-  return enqueue(async () => {
-    const settings = LarpcodeSettings.resolved()
-    const requested = modeOverride ?? settings.egress
+  const skipped = (steps: string[] = []): RotationOutcome => {
     const current = getEgressSnapshot()
-    const mode = requested === "direct" ? "direct" : requested
-    const manual = options.manual === true
-    if (mode === "direct") {
-      return rotationFailure("direct", "mode", "Direct mode has no tunnel to rotate.", current, [])
-    }
-    if (mode === "warp") {
-      const backoff = registrationBackoffRemaining(warpStateDir(egressOwner()))
-      if (backoff > 0) {
-        const minutes = Math.max(1, Math.ceil(backoff / 60_000))
-        const outcome = rotationFailure(
-          "warp",
-          "register",
-          `wgcf register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min, or use Tor or Direct.`,
-          current,
-          [`registration_backoff remaining=${Math.ceil(backoff / 1000)}s`],
-          { retryAfterMs: backoff },
-        )
-        const at = Date.now()
-        logRotation({
-          at,
-          mode: "warp",
-          status: "failed",
-          ipBefore: current.exitIp ?? null,
-          ipAfter: null,
-          step: "register",
-          error: outcome.error,
-          retryAfterMs: backoff,
-        })
-        return outcome
-      }
-    }
+    const mode = modeOverride ?? (current.mode === "direct" ? "warp" : current.mode)
+    return rotationFailure(
+      mode,
+      "cancelled",
+      "Rotation was cancelled because egress switched to Direct.",
+      current,
+      steps,
+    )
+  }
+  return enqueue(
+    async (token) => {
+    const current = getEgressSnapshot()
+    let mode: EgressMode = current.mode
     const steps: string[] = []
-    if (!manual) {
-      const cap = settings.autoRotateMaxPerHour ?? 30
-      const reservation = await reserveRotation(cap)
-      if (!reservation.ok) {
-        const minutes = Math.max(1, Math.ceil(reservation.retryAfterMs / 60_000))
-        const steps = [`rate_limit used=${reservation.used} limit=${reservation.limit}`]
-        const outcome = rotationFailure(
+    if (isCancelled(token)) return skipped(steps)
+    try {
+      const settings = LarpcodeSettings.resolved()
+      // Prefer the tunnel that is actually live when the persisted file and the
+      // snapshot disagree; otherwise a manual/auto rotation could stop the live
+      // tunnel and start a different mode.
+      const live =
+        current.mode !== "direct" &&
+        (current.phase === "ready" || current.phase === "active" || current.phase === "rotating")
+      const requested = modeOverride ?? (live ? current.mode : settings.egress)
+      mode = requested === "direct" ? "direct" : requested
+      const manual = options.manual === true
+      if (mode === "direct") {
+        return rotationFailure("direct", "mode", "Direct mode has no tunnel to rotate.", current, steps)
+      }
+      if (modeOverride !== undefined && current.mode !== mode) {
+        writeDiag(`[egress] rotate refused mode=${mode} active=${current.mode}`)
+        return rotationFailure(
           mode,
-          "rate-limit",
-          `Rotation limit reached (${reservation.used}/${reservation.limit} in the last hour). Try again in ${minutes} min.`,
+          "mode-mismatch",
+          `Cannot rotate ${badge(mode)} while the active egress mode is ${badge(current.mode)}.`,
           current,
           steps,
-          { retryAfterMs: reservation.retryAfterMs },
         )
-        const at = Date.now()
-        logRotation({
-          at,
-          mode,
-          status: "failed",
-          ipBefore: current.exitIp ?? null,
-          ipAfter: null,
-          step: "rate-limit",
-          error: outcome.error,
-          retryAfterMs: reservation.retryAfterMs,
-        })
-        return outcome
       }
-      steps.push(`cap used=${reservation.used}/${reservation.limit}`)
-    }
+      if (mode === "warp") {
+        const backoff = registrationBackoffRemaining(warpStateDir(egressOwner()))
+        if (backoff > 0) {
+          const minutes = Math.max(1, Math.ceil(backoff / 60_000))
+          const outcome = rotationFailure(
+            "warp",
+            "register",
+            `wgcf register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min, or use Tor or Direct.`,
+            current,
+            [`registration_backoff remaining=${Math.ceil(backoff / 1000)}s`],
+            { retryAfterMs: backoff },
+          )
+          const at = Date.now()
+          logRotation({
+            at,
+            mode: "warp",
+            status: "failed",
+            ipBefore: current.exitIp ?? null,
+            ipAfter: null,
+            step: "register",
+            error: outcome.error,
+            retryAfterMs: backoff,
+          })
+          return outcome
+        }
+      }
+      if (!manual) {
+        const cap = settings.autoRotateMaxPerHour ?? 30
+        const reservation = await reserveRotation(cap)
+        if (isCancelled(token)) return skipped(steps)
+        if (!reservation.ok) {
+          const minutes = Math.max(1, Math.ceil(reservation.retryAfterMs / 60_000))
+          const limitSteps = [`rate_limit used=${reservation.used} limit=${reservation.limit}`]
+          const outcome = rotationFailure(
+            mode,
+            "rate-limit",
+            `Rotation limit reached (${reservation.used}/${reservation.limit} in the last hour). Try again in ${minutes} min.`,
+            current,
+            limitSteps,
+            { retryAfterMs: reservation.retryAfterMs },
+          )
+          const at = Date.now()
+          logRotation({
+            at,
+            mode,
+            status: "failed",
+            ipBefore: current.exitIp ?? null,
+            ipAfter: null,
+            step: "rate-limit",
+            error: outcome.error,
+            retryAfterMs: reservation.retryAfterMs,
+          })
+          return outcome
+        }
+        steps.push(`cap used=${reservation.used}/${reservation.limit}`)
+      }
+    if (isCancelled(token)) return skipped(steps)
+    markTunnelOperation(token)
     const label = badge(mode)
     updateEgressSnapshot((snap) => ({
       ...snap,
@@ -958,18 +1339,39 @@ export async function rotateEgress(
     writeDiag(`[egress] rotate start mode=${mode}`)
 
     if (mode === "warp") {
-      const outcome = await rotateWarp({
+      const outcome = await operations.rotateWarp({
         owner: egressOwner(),
         ipBefore: current.exitIp ?? null,
         log: (line) => writeDiag(line),
         onInstalling: (info) => {
+          if (isCancelled(token)) return
           updateEgressSnapshot((snap) => ({
             ...snap,
             installing: info,
             step: info ? `Installing ${info.name} ${info.version}` : snap.step,
           }))
         },
+        cancelled: () => isCancelled(token),
+        maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
       })
+      if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
+        if (!supersededTunnelCleanup(token)) {
+          activeWarp = undefined
+          try {
+            await operations.stopWarp(egressOwner())
+          } catch {
+            /* cancelled rotation cleanup is best effort */
+          }
+        }
+        return rotationFailure(
+          "warp",
+          "cancelled",
+          "WARP rotation was cancelled because egress switched to Direct.",
+          current,
+          [...steps, ...outcome.steps],
+          { ip_before: outcome.ip_before },
+        )
+      }
       const now = Date.now()
       if (outcome.status === "failed") {
         const kept = outcome.tunnel ?? (outcome.keptPrevious ? activeWarp : undefined)
@@ -1075,12 +1477,13 @@ export async function rotateEgress(
         error,
       }
     }
-    const outcome = await rotateTor({
+    const outcome = await operations.rotateTor({
       owner: egressOwner(),
       tunnel: activeTor,
       ipBefore: current.exitIp ?? null,
       log: (line) => writeDiag(line),
     })
+    if (isCancelled(token)) return skipped([...steps, ...outcome.steps])
     const now = Date.now()
     if (outcome.status === "failed") {
       setEgressSnapshot({
@@ -1138,13 +1541,71 @@ export async function rotateEgress(
       ip_after: ipAfter,
       steps: [...steps, ...outcome.steps],
     }
-  })
+    } catch (error) {
+      if (isCancelled(token)) return skipped(steps)
+      const message = errorMessage(error)
+      const at = Date.now()
+      writeDiag(`[egress] rotate failed mode=${mode}: ${message}`)
+      if (mode === "direct") {
+        return rotationFailure("direct", "rotate", message, current, steps)
+      }
+      if (mode === "warp") {
+        activeWarp = undefined
+        setEgressSnapshot({
+          mode: "warp",
+          phase: "failed",
+          step: "rotate",
+          error: message,
+          retryable: true,
+          installing: undefined,
+          ...historyFields(current),
+        })
+        logRotation({
+          at,
+          mode: "warp",
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step: "rotate",
+          error: message,
+        })
+        return rotationFailure("warp", "rotate", message, current, steps)
+      }
+      setEgressSnapshot({
+        ...current,
+        mode: "tor",
+        phase: "failed",
+        step: "rotate",
+        error: message,
+        retryable: true,
+        installing: undefined,
+      })
+      logRotation({
+        at,
+        mode: "tor",
+        status: "failed",
+        ipBefore: current.exitIp ?? null,
+        ipAfter: null,
+        step: "rotate",
+        error: message,
+      })
+      return rotationFailure("tor", "rotate", message, current, steps)
+    }
+    },
+    () => skipped(),
+  )
 }
 
 /** Called on server shutdown. Stops both children and clears proxy state. */
 export async function shutdownEgressService(): Promise<void> {
   stopEgressWatchdog()
-  await stopActive()
+  preemptGeneration += 1
+  cancelOperationTokens()
+  try {
+    await stopActive()
+  } catch (error) {
+    writeDiag(`[egress] shutdown stop failed: ${errorMessage(error)}`)
+  }
   activeWarp = undefined
   activeTor = undefined
   started = false
@@ -1152,14 +1613,21 @@ export async function shutdownEgressService(): Promise<void> {
 }
 
 /** Test seam: reset internal lifecycle state without touching processes. */
-export function _resetEgressServiceForTests(): void {
+export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {}): void {
   stopEgressWatchdog()
   ownerValue = undefined
   started = false
   activeWarp = undefined
   activeTor = undefined
   queue = Promise.resolve()
+  preemptGeneration += 1
+  tunnelRequests = 0
+  activeToken = undefined
+  activeRun = undefined
+  cancelOperationTokens()
+  operationTokens.clear()
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogRunning = false
+  operations = { ...defaultOperations, ...overrides }
 }

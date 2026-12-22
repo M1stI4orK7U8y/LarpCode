@@ -367,12 +367,15 @@ describe("LarpCode server routes", () => {
       }
 
       seedProbe()
+      history.burnIp("203.0.113.9", "quota limit", "warp")
       const shallow = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/reset-limits"))
       expect(shallow.status).toBe(200)
       expect(shallow.json).toEqual({ ok: true, deep: false })
       expect(fs.existsSync(probeFile)).toBe(false)
+      expect(history.burnedIps()).toEqual([])
 
       seedProbe()
+      history.burnIp("203.0.113.9", "quota limit", "warp")
       const rotated = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/reset-limits?mode=rotate"))
       expect(rotated.status).toBe(200)
       expect(rotated.json).toMatchObject({
@@ -381,6 +384,7 @@ describe("LarpCode server routes", () => {
         egress: { status: "failed", mode: "direct", step: "mode" },
       })
       expect(fs.existsSync(probeFile)).toBe(false)
+      expect(history.burnedIps()).toEqual([])
 
       const kept = yield* db.get(sql`SELECT id, title FROM session_v2 WHERE id = 'ses_probe_keep'`)
       expect(kept).toEqual({ id: "ses_probe_keep", title: "Keep me too" })

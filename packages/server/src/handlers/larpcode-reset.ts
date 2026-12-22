@@ -4,11 +4,11 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { sql } from "drizzle-orm"
 import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs"
 import { randomBytes as nodeRandomBytes } from "node:crypto"
-import * as os from "node:os"
 import * as path from "node:path"
-import { rotateEgress } from "@opencode/core/larpcode-egress"
+import { rotateEgress, clearBurnedEgressIps } from "@opencode/core/larpcode-egress"
 import { resetAutoRotateState } from "@opencode/core/plugin/larpcode-auto-rotate"
 import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
+import { diagLogPath, larpcodeGlobalDataDir } from "@opencode/util/larpcode-egress-state"
 
 // LarpCode: side-channel routes the Reset button and the Abliterated setting
 // call. There is no license, activation or signed-directive layer here: the
@@ -348,7 +348,8 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           // probe and waiting-chat state. Waiting chats resume directly and
           // the persisted probe store is removed; sessions and drafts stay.
           resetAutoRotateState()
-          diagWrite("[reset] auto-rotate state cleared")
+          clearBurnedEgressIps()
+          diagWrite("[reset] auto-rotate state and burned addresses cleared")
           // mode=rotate is the TUI usage reset: clear local counters/cooldowns
           // and rotate the selected egress (new Tor circuit / WARP registration)
           // without the destructive deep wipe. The bare shallow reset stays
@@ -452,7 +453,8 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         // Clear auto-rotate cooldown/probe/waiting state alongside the wipe;
         // the egress rotation below is a manual action and starts clean.
         resetAutoRotateState()
-        diagWrite("[reset] auto-rotate state cleared")
+        clearBurnedEgressIps()
+        diagWrite("[reset] auto-rotate state and burned addresses cleared")
 
         // Egress rotation last: it is the slow step (~10-30s on a cold Tor
         // start), and it must not prevent the local wipe from being reported.
@@ -507,8 +509,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
 // their backups alongside the live DB. Falls back to ~/.local/share/opencode
 // which is opencode's hard-coded default on every platform.
 function resolveBackupsDir(): string {
-  const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
-  return path.join(data, "opencode", "session-backups")
+  return path.join(larpcodeGlobalDataDir(), "session-backups")
 }
 
 // Where the ua-spoof plugin picks up the per-reset fingerprint rotation.
@@ -518,8 +519,7 @@ function resolveBackupsDir(): string {
 // their real ids (chat history, tabs, backups all unaffected); only the
 // values that cross the wire change.
 function fingerprintPath(): string {
-  const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
-  return path.join(data, "opencode", "larpcode-fingerprint.json")
+  return path.join(larpcodeGlobalDataDir(), "larpcode-fingerprint.json")
 }
 
 // A small pool of plausible modern Chrome / Firefox UAs. Picked at random on
@@ -539,8 +539,7 @@ const UA_POOL = [
 // rotation step (success AND failure) lands there so a reader can confirm
 // post-hoc why a given pill click did or didn't move the fingerprint.
 function resetDiagPath(): string {
-  const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
-  return path.join(data, "opencode", "log", "larpcode-diag.log")
+  return diagLogPath()
 }
 
 function diagWrite(line: string): void {

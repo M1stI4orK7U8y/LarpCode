@@ -11,6 +11,8 @@ const envKeys = [
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
+  "NO_PROXY",
+  "no_proxy",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
@@ -127,6 +129,32 @@ describe("LarpCode auto-rotate plugin", () => {
     await new Promise((resolve) => setTimeout(resolve, 10))
   })
 
+  test("a quota refusal burns the canonical IPv6 /64 prefix", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "1"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "2a09:bac5:509:2e6::4a:6f",
+    })
+    writeFullCap()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, '{"error":"FreeUsageLimitError"}')
+    const lastRotation = await waitForLastRotation()
+    expect(lastRotation).toMatchObject({
+      status: "failed",
+      ipBefore: "2a09:bac5:509:2e6::4a:6f",
+      ipAfter: null,
+    })
+    expect(history.isBurnedIp("2a09:bac5:509:2e6::4a:8e")).toBe(true)
+    expect(history.burnedIps()[0]).toMatchObject({
+      ip: "2a09:bac5:509:2e6::",
+      reason: "quota limit",
+      mode: "warp",
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+
   test.each([
     ["non-opencode host", "https://api.kilo.ai/v1", 429, "FreeUsageLimitError"],
     ["lookalike host", "https://notopencode.ai/v1", 429, "FreeUsageLimitError"],
@@ -168,6 +196,41 @@ describe("LarpCode auto-rotate plugin", () => {
     await new Promise((resolve) => setTimeout(resolve, 40))
     expect(state.getEgressSnapshot().lastRotation).toBeUndefined()
     expect(rotation.rotationTimestamps()).toHaveLength(1)
+  })
+
+  test.each([
+    ["settings Direct with a stale WARP snapshot", "direct", "warp"],
+    ["settings WARP with a Direct snapshot", "warp", "direct"],
+    ["settings WARP with a Tor snapshot", "warp", "tor"],
+  ])("never rotates or burns on a settings/snapshot mismatch: %s", async (_, egress, snapshotMode) => {
+    process.env.LARPCODE_EGRESS = egress
+    process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "1"
+    state.setEgressSnapshot({
+      mode: snapshotMode as "direct" | "warp" | "tor",
+      phase: snapshotMode === "direct" ? "off" : "ready",
+      ...(snapshotMode === "direct" ? {} : { exitIp: "203.0.113.5" }),
+    })
+    writeFullCap()
+
+    await runResponse("https://opencode.ai/v1", 429, "FreeUsageLimitError")
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(state.getEgressSnapshot().lastRotation).toBeUndefined()
+    expect(rotation.rotationTimestamps()).toHaveLength(1)
+    expect(history.burnedIps()).toHaveLength(0)
+  })
+
+  test("does not rotate or burn when WARP mode routes the request Direct via NO_PROXY", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "1"
+    process.env.NO_PROXY = "opencode.ai"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    writeFullCap()
+
+    await runResponse("https://opencode.ai/v1", 429, "FreeUsageLimitError")
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(state.getEgressSnapshot().lastRotation).toBeUndefined()
+    expect(rotation.rotationTimestamps()).toHaveLength(1)
+    expect(history.burnedIps()).toHaveLength(0)
   })
 
   test("ignores probe sessions by id prefix", async () => {
@@ -230,6 +293,20 @@ describe("auto-rotate decision helpers", () => {
     expect(plugin.shouldRetryRotation({ superseded: true }, true, 0)).toBe(false)
     expect(plugin.shouldRetryRotation({ stopped: true }, true, 0)).toBe(false)
     expect(plugin.shouldRetryRotation({}, true, 3)).toBe(false)
+  })
+
+  test("rotationMode requires agreeing non-direct settings and a usable snapshot", () => {
+    const warp = { autoRotate: true, egress: "warp" as const }
+    expect(plugin.rotationMode(warp, { mode: "warp", phase: "ready" })).toBe("warp")
+    expect(plugin.rotationMode(warp, { mode: "warp", phase: "active" })).toBe("warp")
+    expect(plugin.rotationMode(warp, { mode: "warp", phase: "rotating" })).toBeUndefined()
+    expect(plugin.rotationMode(warp, { mode: "warp", phase: "rotating" }, { allowRotating: true })).toBe("warp")
+    expect(plugin.rotationMode(warp, { mode: "direct", phase: "off" })).toBeUndefined()
+    expect(plugin.rotationMode(warp, { mode: "tor", phase: "ready" })).toBeUndefined()
+    expect(plugin.rotationMode(warp, { mode: "warp", phase: "failed" })).toBeUndefined()
+    expect(plugin.rotationMode(warp, { mode: "warp", phase: "off" })).toBeUndefined()
+    expect(plugin.rotationMode({ autoRotate: true, egress: "direct" }, { mode: "warp", phase: "ready" })).toBeUndefined()
+    expect(plugin.rotationMode({ autoRotate: false, egress: "warp" }, { mode: "warp", phase: "ready" })).toBeUndefined()
   })
 
   test("routeIsSpent only spends hand-picked routes under Auto", () => {

@@ -2,11 +2,13 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   EgressNotReadyError,
   clientDescriptor,
   diagLogPath,
   getEgressSnapshot,
+  larpcodeDataDir,
   logEgressDecision,
   markEgressRequest,
   publicEgressState,
@@ -223,6 +225,34 @@ describe("egress snapshot registry", () => {
 })
 
 describe("egress diagnostics", () => {
+  test("data and diagnostic paths follow the resolved XDG root", () => {
+    expect(larpcodeDataDir()).toBe(path.join(dataRoot, "opencode", "larpcode"))
+    expect(diagLogPath()).toBe(path.join(dataRoot, "opencode", "log", "larpcode-diag.log"))
+  })
+
+  test.skipIf(process.platform !== "win32")("standalone Windows CLI uses the desktop data root", () => {
+    const appData = path.join(os.tmpdir(), "larpcode-egress-standalone-appdata")
+    const root = path.join(appData, "ai.larpcode.desktop", "xdg")
+    const module = pathToFileURL(path.join(import.meta.dir, "../src/larpcode-egress-state.ts")).href
+    const result = Bun.spawnSync({
+      cmd: [
+        process.execPath,
+        "--define",
+        'LARPCODE_CLI_DISTRIBUTION="1"',
+        "-e",
+        `const m = await import(${JSON.stringify(module)}); console.log(JSON.stringify({ data: m.larpcodeDataDir(), diag: m.diagLogPath() }))`,
+      ],
+      env: { ...process.env, APPDATA: appData, XDG_DATA_HOME: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    expect(JSON.parse(result.stdout.toString())).toEqual({
+      data: path.join(root, "data", "opencode", "larpcode"),
+      diag: path.join(root, "data", "opencode", "log", "larpcode-diag.log"),
+    })
+  })
+
   test("safeEndpoint strips credentials and rejects malformed URLs", () => {
     expect(safeEndpoint("http://user:secret@127.0.0.1:41001/path?q=1")).toBe("127.0.0.1:41001")
     expect(safeEndpoint("not a url")).toBeUndefined()

@@ -1,7 +1,9 @@
 import { appendFileSync, mkdirSync } from "node:fs"
-import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname } from "node:path"
 import { classifyProviderFailure } from "@opencode/ai/route"
+import { diagLogPath } from "@opencode/util/larpcode-egress-state"
+
+export { diagLogPath }
 
 // Always-on, redacted diagnostics for HTTP 413 responses. A 413 is rare and
 // the evidence matters, so it bypasses LARPCODE_DIAG. Never include the
@@ -69,11 +71,6 @@ export function formatHttp413Diagnostic(input: Http413DiagnosticInput): string {
     `server=${token(server)}`,
     `cf_ray=${token(cfRay)}`,
   ].join(" ")
-}
-
-export function diagLogPath(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
-  return join(data, "opencode", "log", "larpcode-diag.log")
 }
 
 export function recordHttp413(input: Http413DiagnosticInput): string {

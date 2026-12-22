@@ -13,6 +13,11 @@ import {
   type IpUsageEntry,
   type RotationHistoryEntry,
 } from "./larpcode-egress-state.js"
+import {
+  canonicalEgressIdentity,
+  isIpv6EgressIdentity,
+  nextFreeReset,
+} from "./larpcode-egress-identity.js"
 
 const MAX_ROTATIONS = 100
 const MAX_BURNED = 200
@@ -45,16 +50,37 @@ function sanitizeRotation(value: unknown): RotationHistoryEntry | undefined {
   }
 }
 
+function identityOf(ip: string): string {
+  return canonicalEgressIdentity(ip) || ip.trim()
+}
+
+function burnedExpiresAt(entry: Pick<BurnedIpEntry, "ip" | "at">): number {
+  return isIpv6EgressIdentity(entry.ip) ? nextFreeReset(entry.at) : entry.at + BURNED_IP_TTL_MS
+}
+
 function sanitizeBurned(value: unknown): BurnedIpEntry | undefined {
   if (!value || typeof value !== "object") return undefined
   const item = value as Partial<BurnedIpEntry>
   if (typeof item.ip !== "string" || typeof item.at !== "number" || typeof item.reason !== "string") return undefined
+  const ip = identityOf(item.ip)
+  if (!ip) return undefined
   return {
-    ip: item.ip,
+    ip,
     at: item.at,
     reason: item.reason,
     ...(typeof item.mode === "string" ? { mode: item.mode } : {}),
   }
+}
+
+/** Canonicalize legacy exact-IPv6 entries, merge duplicates, and drop expired burns. */
+function normalizeBurned(entries: readonly BurnedIpEntry[], now: number): BurnedIpEntry[] {
+  const byIdentity = new Map<string, BurnedIpEntry>()
+  for (const entry of entries) {
+    if (burnedExpiresAt(entry) <= now) continue
+    const existing = byIdentity.get(entry.ip)
+    if (!existing || entry.at >= existing.at) byIdentity.set(entry.ip, entry)
+  }
+  return [...byIdentity.values()].sort((a, b) => b.at - a.at).slice(0, MAX_BURNED)
 }
 
 function sanitizeUsage(value: unknown): IpUsageEntry | undefined {
@@ -77,11 +103,11 @@ function readStore(now = Date.now()): Store {
     const rotations = Array.isArray(raw.rotations)
       ? raw.rotations.map(sanitizeRotation).filter((item): item is RotationHistoryEntry => item !== undefined)
       : []
-    const cutoff = now - BURNED_IP_TTL_MS
     const burned = Array.isArray(raw.burned)
-      ? raw.burned
-          .map(sanitizeBurned)
-          .filter((item): item is BurnedIpEntry => item !== undefined && item.at > cutoff)
+      ? normalizeBurned(
+          raw.burned.map(sanitizeBurned).filter((item): item is BurnedIpEntry => item !== undefined),
+          now,
+        )
       : []
     const usage = Array.isArray(raw.usage)
       ? raw.usage.map(sanitizeUsage).filter((item): item is IpUsageEntry => item !== undefined)
@@ -120,25 +146,29 @@ export function burnedIps(now = Date.now()): BurnedIpEntry[] {
 }
 
 export function isBurnedIp(ip: string | undefined | null, now = Date.now()): boolean {
-  if (!ip) return false
-  return readStore(now).burned.some((entry) => entry.ip === ip)
+  const identity = identityOf(ip ?? "")
+  if (!identity) return false
+  return readStore(now).burned.some((entry) => entry.ip === identity)
 }
 
 export function burnIp(ip: string | undefined | null, reason: string, mode?: string, now = Date.now()): BurnedIpEntry[] {
-  if (!ip) return burnedIps(now)
+  const identity = identityOf(ip ?? "")
+  if (!identity) return burnedIps(now)
   const store = readStore(now)
-  const existing = store.burned.find((entry) => entry.ip === ip)
+  const existing = store.burned.find((entry) => entry.ip === identity)
   if (existing) {
     existing.at = now
     existing.reason = reason
     if (mode) existing.mode = mode
   } else {
-    store.burned.unshift({ ip, at: now, reason, ...(mode ? { mode } : {}) })
+    store.burned.unshift({ ip: identity, at: now, reason, ...(mode ? { mode } : {}) })
   }
-  store.burned = store.burned.slice(0, MAX_BURNED)
-  // Keep the usage view's burned marker in sync.
-  const usage = store.usage.find((entry) => entry.ip === ip)
-  if (usage) usage.burnedAt = now
+  store.burned = normalizeBurned(store.burned, now)
+  // Keep the usage view's burned marker in sync, matching canonical identity
+  // so legacy exact IPv6 usage rows still reflect their /64 burn.
+  for (const usage of store.usage) {
+    if (identityOf(usage.ip) === identity) usage.burnedAt = now
+  }
   writeStore(store)
   return store.burned
 }

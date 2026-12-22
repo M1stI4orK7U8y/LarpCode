@@ -32,14 +32,13 @@ export * as LarpcodeImpersonateFetch from "./larpcode-impersonate-fetch.js"
 
 import { spawn } from "node:child_process"
 import { appendFileSync, mkdirSync } from "node:fs"
-import { homedir } from "node:os"
 import { dirname as pathDirname, join as pathJoin } from "node:path"
 import { resolveDependency } from "./larpcode-dependencies.js"
+import { diagLogPath, larpcodeGlobalDataDir } from "./larpcode-egress-state.js"
 
 
 function currentDiagPath(): string {
-  const data = process.env.XDG_DATA_HOME || pathJoin(homedir(), ".local", "share")
-  return pathJoin(data, "opencode", "log", "larpcode-diag.log")
+  return diagLogPath()
 }
 function diag(line: string): void {
   try {
@@ -146,8 +145,7 @@ function pickProfile(seed: string): Profile {
 // application-level identity.
 function activeNonce(): string {
   try {
-    const data = process.env.XDG_DATA_HOME || pathJoin(homedir(), ".local", "share")
-    const fp = pathJoin(data, "opencode", "larpcode-fingerprint.json")
+    const fp = pathJoin(larpcodeGlobalDataDir(), "larpcode-fingerprint.json")
     const raw = require("node:fs").readFileSync(fp, "utf8") as string
     const parsed = JSON.parse(raw) as { nonce?: string }
     if (typeof parsed.nonce === "string" && parsed.nonce.length >= 16) return parsed.nonce

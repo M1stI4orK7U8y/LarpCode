@@ -16,6 +16,11 @@ import { join } from "node:path"
 import { findWgcf, findWireproxy } from "./larpcode-dependencies.js"
 import { installDependency } from "./larpcode-deps-install.js"
 import { larpcodeDataDir, rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
+import { isBurnedIp } from "./larpcode-egress-history.js"
+import {
+  canonicalEgressIdentity,
+  isIpv6EgressIdentity,
+} from "./larpcode-egress-identity.js"
 import {
   cleanupStalePid,
   readPidRecord,
@@ -91,6 +96,8 @@ export type WarpSetupOptions = {
   readonly endpoint?: string
   /** Maximum endpoint candidates to try before reporting failure. */
   readonly maxEndpointAttempts?: number
+  /** Stop trying endpoints and clean up when the caller no longer wants this tunnel. */
+  readonly cancelled?: () => boolean
 }
 
 const TRACE_TIMEOUT_MS = 15_000
@@ -595,6 +602,7 @@ function readLogSince(path: string, offset: number): string {
 
 type HandshakeWait =
   | { readonly kind: "seen"; readonly startedAt: number }
+  | { readonly kind: "cancelled" }
   | { readonly kind: "exited" | "unanswered" | "timeout"; readonly tail: string[] }
 
 async function waitForWarpHandshake(
@@ -602,11 +610,13 @@ async function waitForWarpHandshake(
   logPath: string,
   logOffset: number,
   overallTimeoutMs: number,
+  cancelled?: () => boolean,
 ): Promise<HandshakeWait> {
   const startedAt = Date.now()
   const overallDeadline = startedAt + overallTimeoutMs
   const handshakeDeadline = startedAt + Math.min(HANDSHAKE_WAIT_MS, overallTimeoutMs)
   while (Date.now() < overallDeadline) {
+    if (cancelled?.()) return { kind: "cancelled" }
     const pidRecord = readPidRecord(pidFile)
     if (pidRecord && pidRecord.childPid > 0 && !isAlive(pidRecord.childPid)) {
       return { kind: "exited", tail: tailLogLines(logPath, 5) }
@@ -632,6 +642,7 @@ async function tryProfileEndpoints(
   profile: ProfileCandidate,
   limit: number,
   log: (line: string) => void,
+  reject?: (ip: string) => WarpIdentityRejection | undefined,
 ): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
   const { wireproxy } = deps
   const pidFile = join(dir, PID_FILE)
@@ -645,6 +656,10 @@ async function tryProfileEndpoints(
   let lastFailure: Failure = { ok: false, step: "setup", error: "WARP setup failed", retryable: true }
 
   for (let attempt = 0; attempt < endpoints.length; attempt++) {
+    if (options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+    }
     const endpoint = endpoints[attempt]!
     log(`[warp] endpoint=${endpoint} attempt=${attempt + 1}/${endpoints.length} profile=${profile.label}`)
     await stopSupervisedPid(pidFile)
@@ -678,6 +693,10 @@ async function tryProfileEndpoints(
       )
 
       const tested = await run(wireproxy, wireproxyTestArgs(configPath), 15_000)
+      if (options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+      }
       if (tested.code !== 0) {
         const detail = clean(tested.stderr || tested.stdout || tested.error || "config test failed")
         log(`[warp] config test failed: ${detail.slice(0, 300)}`)
@@ -707,7 +726,11 @@ async function tryProfileEndpoints(
           log(`[warp] start threw: ${message}`)
           return { ok: false, step: "start", error: message }
         }
-        const wait = await waitForWarpHandshake(pidFile, logPath, logOffset, overallTimeoutMs)
+        const wait = await waitForWarpHandshake(pidFile, logPath, logOffset, overallTimeoutMs, options.cancelled)
+        if (wait.kind === "cancelled") {
+          await stopSupervisedPid(pidFile)
+          return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+        }
         if (wait.kind === "seen") {
           handshakeStarted = wait.startedAt
           handshakeSeen = true
@@ -745,6 +768,10 @@ async function tryProfileEndpoints(
       const overallDeadline = handshakeStarted + overallTimeoutMs
       let ready = false
       while (Date.now() < overallDeadline) {
+        if (options.cancelled?.()) {
+          await stopSupervisedPid(pidFile)
+          return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+        }
         const remaining = overallDeadline - Date.now()
         if (await probeWarpReadyz(healthPort!, Math.max(100, Math.min(800, remaining)), fetchImpl)) {
           ready = true
@@ -783,6 +810,25 @@ async function tryProfileEndpoints(
           ...(tail.length > 0 ? { logTail: tail } : {}),
         }
         log(`[warp] trace failed endpoint=${endpoint}: ${trace.error}`)
+        continue
+      }
+
+      if (options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+      }
+      const rejection = reject?.(trace.ip)
+      if (rejection) {
+        const tail = tailLogLines(logPath, 5)
+        await stopSupervisedPid(pidFile)
+        lastFailure = {
+          ok: false,
+          step: rejection.step,
+          error: rejection.error,
+          retryable: true,
+          ...(tail.length > 0 ? { logTail: tail } : {}),
+        }
+        log(`[warp] rejected ip=${trace.ip} endpoint=${endpoint} step=${rejection.step}: ${rejection.error}`)
         continue
       }
 
@@ -828,6 +874,15 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
 
   const deps = await resolveDeps(options)
   if (!deps.ok) return deps
+  const cancelledResult = (): WarpSetupResult => ({
+    ok: false,
+    step: "cancelled",
+    error: "WARP setup was cancelled",
+  })
+  if (options.cancelled?.()) {
+    await stopSupervisedPid(pidFile)
+    return cancelledResult()
+  }
   const { wgcf } = deps
 
   const profilePath = join(dir, PROFILE_FILE)
@@ -860,6 +915,10 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
     const result = await tryProfileEndpoints(deps, options, dir, candidates, existing, MAX_ENDPOINT_ATTEMPTS, log)
     if (result.ok) return { ok: true, tunnel: result.tunnel }
     firstFailure = result
+    if (options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return cancelledResult()
+    }
   }
 
   const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint)
@@ -871,7 +930,7 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
         dir,
         candidates,
         { profileText: fresh.profileText, label: "fresh", accountPath: fresh.accountPath },
-        candidates.length,
+        MAX_ENDPOINT_ATTEMPTS,
         log,
       )
       if (result.ok) return { ok: true, tunnel: result.tunnel }
@@ -881,6 +940,7 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
     }
   } else if (!existing) {
     await stopSupervisedPid(pidFile)
+    if (options.cancelled?.()) return cancelledResult()
     return {
       ok: false,
       step: fresh.step,
@@ -889,8 +949,21 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
     }
   }
 
+  if (options.cancelled?.()) {
+    await stopSupervisedPid(pidFile)
+    return cancelledResult()
+  }
+
   if (existing && candidates.length > attemptLimit(options, MAX_ENDPOINT_ATTEMPTS)) {
-    const result = await tryProfileEndpoints(deps, options, dir, candidates, existing, candidates.length, log)
+    const result = await tryProfileEndpoints(
+      deps,
+      options,
+      dir,
+      candidates,
+      existing,
+      Math.min(candidates.length, MAX_ENDPOINT_ATTEMPTS * 2),
+      log,
+    )
     if (result.ok) return { ok: true, tunnel: result.tunnel }
     if (!firstFailure) firstFailure = result
   }
@@ -926,17 +999,59 @@ export async function stopWarp(owner = "default"): Promise<void> {
 export type WarpRotationOptions = WarpSetupOptions & {
   /** Current exit IP before rotation, when the current tunnel is verified. */
   readonly ipBefore?: string | null
+  /** Extra identities to reject in addition to the current and burned ones. */
+  readonly rejectIdentities?: ReadonlyArray<string>
 }
 
 export type WarpRotationStatus = "rotated" | "same_ip" | "unverified"
 
-/** Classify a completed WARP setup by comparing the verified exit IPs. */
+export type WarpIdentityRejection = {
+  readonly step: "same-ip" | "burned"
+  readonly error: string
+}
+
+/**
+ * Reject a candidate WARP exit identity when it is the same canonical identity
+ * as the previous one (including another address in the same IPv6 /64) or a
+ * burned identity. Burned IPv6 /64 prefixes stay rejected until the daily reset.
+ */
+export function warpIdentityRejection(
+  ipBefore: string | null | undefined,
+  ipAfter: string | null | undefined,
+  options: { readonly rejectIdentities?: ReadonlyArray<string>; readonly now?: number } = {},
+): WarpIdentityRejection | undefined {
+  const after = canonicalEgressIdentity(ipAfter)
+  if (!after) return undefined
+  const before = canonicalEgressIdentity(ipBefore)
+  if (before && before === after) {
+    const scope = isIpv6EgressIdentity(after) ? "IPv6 /64 prefix" : "address"
+    return {
+      step: "same-ip",
+      error: `WARP returned the same egress ${scope} (${after}) as before rotation.`,
+    }
+  }
+  const rejected = (options.rejectIdentities ?? []).some((value) => canonicalEgressIdentity(value) === after)
+  if (rejected || isBurnedIp(after, options.now)) {
+    const scope = isIpv6EgressIdentity(after) ? "IPv6 /64 prefix" : "address"
+    const reset = isIpv6EgressIdentity(after) ? " until the daily reset (~01:05 UTC)" : ""
+    return {
+      step: "burned",
+      error: `WARP returned a burned egress ${scope} (${after})${reset}.`,
+    }
+  }
+  return undefined
+}
+
+/** Classify a completed WARP setup by comparing the verified exit identities. */
 export function warpRotationStatus(
   ipBefore: string | null | undefined,
   ipAfter: string | null | undefined,
 ): WarpRotationStatus {
   if (!ipAfter || !ipBefore) return "unverified"
-  return ipBefore === ipAfter ? "same_ip" : "rotated"
+  const before = canonicalEgressIdentity(ipBefore)
+  const after = canonicalEgressIdentity(ipAfter)
+  if (!before || !after) return ipBefore === ipAfter ? "same_ip" : "rotated"
+  return before === after ? "same_ip" : "rotated"
 }
 
 function rotationResult(ipBefore: string | null, tunnel: WarpTunnel, steps: string[]): WarpRotationOutcome {
@@ -948,6 +1063,38 @@ function rotationResult(ipBefore: string | null, tunnel: WarpTunnel, steps: stri
     return { status, ip: ipAfter, ip_before: ipBefore!, ip_after: ipAfter, steps, tunnel }
   }
   return { status, ip_before: ipBefore!, ip_after: ipAfter, steps, tunnel }
+}
+
+/**
+ * Decide the rotation outcome after the previous profile was restored. A
+ * restored tunnel that landed on a different, non-burned identity counts as a
+ * successful rotation; otherwise WARP stays on the previous connection and
+ * reports why no fresh address was available.
+ */
+export function restoredWarpRotation(
+  ipBefore: string | null,
+  tunnel: WarpTunnel,
+  failure: { readonly step: string; readonly error: string } | undefined,
+  retryAfterMs: number | undefined,
+  steps: string[],
+  rejection: WarpIdentityRejection | undefined,
+): WarpRotationOutcome {
+  steps.push(`previous restored ip=${tunnel.exitIp}`)
+  if (!rejection) {
+    steps.push("previous profile has a fresh identity")
+    return rotationResult(ipBefore, tunnel, steps)
+  }
+  const finalFailure = failure ?? { step: "setup", error: "WARP rotation failed" }
+  return {
+    status: "failed",
+    step: finalFailure.step,
+    error: `Could not get a new WARP address (${finalFailure.error}). The previous WARP connection is still on.`,
+    ip_before: ipBefore,
+    steps,
+    tunnel,
+    keptPrevious: true,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  }
 }
 
 export async function rotateWarp(options: WarpRotationOptions = {}): Promise<WarpRotationOutcome> {
@@ -997,6 +1144,15 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
       ...(hadLiveTunnel ? { keptPrevious: true } : {}),
     }
   }
+  const cancelledOutcome = (keptPrevious = false): WarpRotationOutcome => ({
+    status: "failed",
+    step: "cancelled",
+    error: "WARP rotation was cancelled",
+    ip_before: ipBefore,
+    steps,
+    ...(hadLiveTunnel && keptPrevious ? { keptPrevious: true } : {}),
+  })
+  if (options.cancelled?.()) return cancelledOutcome(true)
   const { wgcf } = deps
 
   const savedProfile = readProfileText(profilePath)
@@ -1013,12 +1169,23 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
     (previous ? profileEndpointFromText(previous.profileText) : undefined) ??
     (savedProfile ? profileEndpointFromText(savedProfile) : undefined) ??
     (cachedProfile ? profileEndpointFromText(cachedProfile) : undefined)
-  const candidates = warpEndpointCandidates(options, [preferredEndpoint])
+  // Keep the saved endpoint first when restoring a working profile, but let
+  // rotation start with a randomized Anycast endpoint (Cloudflare's Anycast
+  // still routes it to the nearest colo) instead of pinning the same ingress
+  // endpoint on every hop.
+  const restoreCandidates = warpEndpointCandidates(options, [preferredEndpoint])
+  const rotationCandidates = warpEndpointCandidates(options, [])
+  const rejectIdentity = (ip: string) =>
+    warpIdentityRejection(ipBefore, ip, { rejectIdentities: options.rejectIdentities })
 
   // Register BEFORE stopping the live tunnel or replacing the saved profile:
   // a 429 or outage keeps the working tunnel alive instead of dropping WARP.
   step("register fresh wgcf identity")
   const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint)
+  if (options.cancelled?.()) {
+    cleanupTempIdentity(dir, "fresh")
+    return cancelledOutcome(true)
+  }
   if (!fresh.ok) {
     step(`register failed step=${fresh.step} error=${fresh.error}`)
     return {
@@ -1033,61 +1200,79 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   }
 
   let firstFailure: Failure | undefined
+  let identityFailure: Failure | undefined
+  let retryAfterMs: number | undefined
+  const isIdentityFailure = (failure: Failure) => failure.step === "same-ip" || failure.step === "burned"
   try {
     step("stop current tunnel")
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
+    if (options.cancelled?.()) return cancelledOutcome()
 
     const freshResult = await tryProfileEndpoints(
       deps,
       options,
       dir,
-      candidates,
+      rotationCandidates,
       { profileText: fresh.profileText, label: "fresh", accountPath: fresh.accountPath },
       MAX_ENDPOINT_ATTEMPTS,
       log,
+      rejectIdentity,
     )
     if (freshResult.ok) return rotationResult(ipBefore, freshResult.tunnel, steps)
+    if (freshResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
     firstFailure = freshResult
+    if (isIdentityFailure(freshResult)) identityFailure = freshResult
     step(`fresh profile failed step=${freshResult.step} error=${freshResult.error}`)
 
     step("register backup wgcf identity")
     const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint)
+    if (options.cancelled?.()) {
+      cleanupTempIdentity(dir, "backup")
+      return cancelledOutcome()
+    }
     if (backup.ok) {
       try {
         const backupResult = await tryProfileEndpoints(
           deps,
           options,
           dir,
-          candidates,
+          rotationCandidates,
           { profileText: backup.profileText, label: "backup", accountPath: backup.accountPath },
-          candidates.length,
+          MAX_ENDPOINT_ATTEMPTS,
           log,
+          rejectIdentity,
         )
         if (backupResult.ok) return rotationResult(ipBefore, backupResult.tunnel, steps)
+        if (backupResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
+        if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
+        if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
         step(`backup profile failed step=${backupResult.step} error=${backupResult.error}`)
       } finally {
         cleanupTempIdentity(dir, "backup")
       }
     } else {
+      if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
       step(`backup register failed step=${backup.step} error=${backup.error}`)
     }
 
+    if (options.cancelled?.()) return cancelledOutcome()
     if (previous) {
       step("restore previous profile")
-      const restored = await tryProfileEndpoints(deps, options, dir, candidates, previous, 3, log)
+      const restored = await tryProfileEndpoints(deps, options, dir, restoreCandidates, previous, 3, log)
       if (restored.ok) {
-        step(`previous restored ip=${restored.tunnel.exitIp}`)
-        return {
-          status: "failed",
-          step: firstFailure.step,
-          error: `Could not get a new WARP address (${firstFailure.error}). The previous WARP connection is still on.`,
-          ip_before: ipBefore,
+        const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
+        return restoredWarpRotation(
+          ipBefore,
+          restored.tunnel,
+          identityFailure ?? firstFailure,
+          retryAfterMs,
           steps,
-          tunnel: restored.tunnel,
-          keptPrevious: true,
-        }
+          restoredRejection,
+        )
       }
+      if (restored.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
+      if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
       step(`previous profile failed step=${restored.step} error=${restored.error}`)
     }
   } finally {
@@ -1095,13 +1280,15 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   }
 
   await stopSupervisedPid(pidFile)
+  const failure = identityFailure ?? firstFailure
+  const retry = retryAfterMs ?? failure?.retryAfterMs ?? firstFailure?.retryAfterMs
   return {
     status: "failed",
-    step: firstFailure?.step ?? "setup",
-    error: firstFailure?.error ?? "WARP rotation failed",
+    step: failure?.step ?? "setup",
+    error: failure?.error ?? "WARP rotation failed",
     ip_before: ipBefore,
     steps,
-    ...(firstFailure?.retryAfterMs !== undefined ? { retryAfterMs: firstFailure.retryAfterMs } : {}),
+    ...(retry !== undefined ? { retryAfterMs: retry } : {}),
   }
 }
 

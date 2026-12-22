@@ -731,6 +731,37 @@ describe("ModelResolver", () => {
     }),
   )
 
+  it.effect("fails an empty stored credential instead of substituting a public key", () =>
+    Effect.gen(function* () {
+      const resolved = yield* ModelResolver.fromCatalogModel(
+        model("@opencode/ai/providers/openai-compatible", {
+          providerID: Provider.ID.opencode,
+          settings: {
+            apiKey: "public",
+            baseURL: "https://opencode.ai/inference/openai/v1",
+          },
+          headers: {},
+          body: {},
+        }),
+        Credential.Key.make({ type: "key", key: "" }),
+      )
+      const failure = yield* resolved.route.auth
+        .apply({
+          request: ai.request({ model: resolved, prompt: "Hello" }),
+          method: "POST",
+          url: "https://opencode.ai/inference/openai/v1/chat/completions",
+          body: "{}",
+          headers: Headers.empty,
+        })
+        .pipe(Effect.flip)
+
+      expect(failure).toMatchObject({
+        _tag: "MissingCredentialError",
+        message: "Missing auth credential: apiKey",
+      })
+    }),
+  )
+
   it.effect("lets Azure CLI requests past package auth for the Azure plugin to authorize", () =>
     withConfigEnv({}, () =>
       Effect.gen(function* () {

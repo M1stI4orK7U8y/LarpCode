@@ -17,6 +17,7 @@ import {
 } from "@opencode/ai/effect"
 import { RequestExecutor } from "@opencode/ai/route"
 import { Permission } from "@opencode/core/permission"
+import { Integration } from "@opencode/core/integration"
 import { ID } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { Provider } from "@opencode/core/provider"
@@ -134,6 +135,16 @@ describe("toSessionError", () => {
     )
     expect(SessionRunnerRetry.isRetryable(other)).toBe(true)
     expect(toSessionError(other)).toMatchObject({ type: "provider.rate-limit", retryAfterMs: 10_000 })
+  })
+
+  test("maps Console authorization failures to provider auth with the Console guidance", () => {
+    const authorization = new Integration.AuthorizationError({
+      cause: new Error("Reconnect OpenCode Console to continue."),
+    })
+    expect(toSessionError(authorization)).toEqual({
+      type: "provider.auth",
+      message: "Reconnect OpenCode Console to continue.",
+    })
   })
 
   test("tells a budget on the requested model from one pausing all model use", () => {
