@@ -22,7 +22,7 @@ pkgname=larpcode-cli
 # Resolved relative to this PKGBUILD so `makepkg --printsrcinfo` in a clone
 # reports the checkout's version. Falls back when the file is not present
 # (for example when only the PKGBUILD was copied somewhere else).
-pkgver=$(cat "$(dirname "${BASH_SOURCE[0]}")/../../VERSION" 2>/dev/null || echo 1.0.2)
+pkgver=$(cat "$(dirname "${BASH_SOURCE[0]}")/../../VERSION" 2>/dev/null || echo 1.1.0)
 pkgrel=2
 pkgdesc="AI coding agent for the terminal (LarpCode CLI, no desktop app)"
 arch=('x86_64' 'aarch64')
@@ -31,11 +31,10 @@ license=('MIT')
 depends=('glibc')
 makedepends=('bun')
 # Tor and curl-impersonate are bundled under /usr/lib/$pkgname/deps, like
-# the Windows desktop build bundles them. Only WARP stays external: it is a
-# system daemon, not a binary that can ship in a package.
-optdepends=(
-  'cloudflare-warp-bin: rotate egress IP through Cloudflare WARP (AUR, x86_64 only)'
-)
+# the Windows desktop build bundles them. The WARP helpers (wireproxy and
+# wgcf) are downloaded and SHA-256-verified into the user's LarpCode data
+# directory on first use, or can be provided with LARPCODE_WIREPROXY_BIN and
+# LARPCODE_WGCF_BIN.
 provides=('larpcode')
 conflicts=('larpcode' 'larpcode-bin' 'larpcode-cli-bin')
 # Bun-compiled executables embed their payload in the binary; stripping or

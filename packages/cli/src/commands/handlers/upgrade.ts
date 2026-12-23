@@ -11,6 +11,12 @@ export default Runtime.handler(
   Commands.commands.upgrade,
   Effect.fn("cli.upgrade")(
     function* (input) {
+      // The update feed and installer are external fetches: use the running
+      // server's single tunnel when WARP/Tor is selected, and fail closed when
+      // it is unavailable. Direct mode is left untouched. Loaded lazily so
+      // `upgrade --help` and other commands don't pay for the client graph.
+      const { ServerConnection } = yield* Effect.promise(() => import("../../services/server-connection"))
+      yield* ServerConnection.refreshClientEgress().pipe(Effect.ignore)
       intro("Upgrade")
       const updater = yield* Updater.Service
       const method = Option.getOrUndefined(input.method) ?? (yield* updater.method())

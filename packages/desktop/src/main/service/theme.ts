@@ -36,9 +36,4 @@ export function registerThemeHandlers(): void {
       return { ok: false }
     }
   })
-
-  ipcMain.removeHandler("larpcode:backdrop-luminance")
-  ipcMain.handle("larpcode:backdrop-luminance", async () => {
-    return null
-  })
 }

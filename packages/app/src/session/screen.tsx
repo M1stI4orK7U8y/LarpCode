@@ -44,10 +44,12 @@ import { createTimelineQuote, TimelineQuote } from "./timeline/quote"
 import { createTimelineQuoteHighlight } from "./timeline/quote-highlight"
 import { ActiveSessionComposerRegion, createActiveSessionRegion } from "./composer/region"
 import { SessionIdentityHeader, SessionLocation } from "./session-identity-header"
+import { sessionTitle } from "./title"
 import { SessionHeaderDrag, windowDragEnabled } from "./header/drag-area"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useServer } from "@/runtime/server/current"
 import { reviewGlyphFill, SessionReviewToggle } from "./header/session-header-actions"
+import { createMediaQuery } from "@solid-primitives/media"
 import { createTimelineCache } from "./timeline/cache"
 import { createPanelMotion, holdLandingWidth, panelOpacity, setPanelResizing } from "@/shell/panel-motion"
 
@@ -82,6 +84,9 @@ function SessionScreenContent(props: {
   const settings = useSettings()
   const server = useServer()
   const isDesktop = session.isDesktop
+  const narrowHeader = createMediaQuery("(max-width: 639px)")
+  const mobileTitle = () =>
+    sessionTitle(session.data.info()?.title) ?? language.t("session.tab.session")
   const bottomMobileTabs = () => settings.general.mobileTitlebarPosition() === "bottom"
   const sidebar = createPanelSidebar()
 
@@ -356,7 +361,7 @@ function SessionScreenContent(props: {
       <Show when={!isDesktop() && !!session.identity.params.id && mobileView() === "session"}>
         <div
           data-slot="session-location-bar"
-          class="flex h-9 shrink-0 items-center border-b border-v2-border-border-base px-2"
+          class="flex h-9 shrink-0 items-center gap-2 border-b border-v2-border-border-base px-2"
         >
           <SessionLocation
             project={location.project()}
@@ -369,6 +374,15 @@ function SessionScreenContent(props: {
               screen: props.screen,
             }}
           />
+          <Show when={narrowHeader()}>
+            <span
+              data-slot="session-mobile-title"
+              class="larpcode-session-title min-w-0 flex-1 truncate text-[13px] font-medium leading-text-compact text-v2-text-text-base"
+              dir="auto"
+            >
+              {mobileTitle()}
+            </span>
+          </Show>
         </div>
       </Show>
       {/* Surface query errors without suspending session metadata while messages load. */}

@@ -61,7 +61,7 @@ export function CredentialImportDialog(props: {
         </Show>
       </DialogBody>
       <DialogFooter>
-        <div class="flex w-full items-center justify-end gap-2">
+        <div class="flex w-full items-end justify-center gap-3">
           <Button
             variant="neutral"
             disabled={props.busy}
@@ -70,7 +70,7 @@ export function CredentialImportDialog(props: {
           >
             {language.t("larpcode.credentialImport.manual")}
           </Button>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-col items-center gap-1">
             <span class="text-[11px] leading-4 font-[530] text-v2-state-fg-success">
               {language.t("larpcode.credentialImport.recommended")}
             </span>

@@ -190,7 +190,7 @@ function MessageTimelineView(
       void data.location.vcs.sync({ directory }).catch(() => undefined)
     },
   )
-  const turnPadding = () => "px-4 md:px-6"
+  const turnPadding = () => "px-4 md:px-8"
   const showHeader = createMemo(() => !props.hideHeader && (props.data.showHeader() || workspaceSession()))
   const messageByID = projection.messageByID
 

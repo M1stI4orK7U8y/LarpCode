@@ -11,6 +11,7 @@ import { DialogServer } from "@/servers/connect/dialog"
 import { LocationProvider } from "@/workspaces/location"
 import { SettingsGeneral } from "./general/general"
 import { SettingsAppearance } from "./appearance/appearance"
+import { SettingsNetwork } from "./general/larpcode-egress"
 import { experimentalSettingsAvailable, SettingsExperimental } from "./experimental/experimental"
 import { SettingsKeybinds } from "./keybinds/keybinds"
 import { SettingsNotifications } from "./notifications/notifications"
@@ -39,6 +40,7 @@ import "@/settings/settings.css"
 const rootClientTabs = [
   { value: "general", icon: pageIcons.general, label: "settings.tab.preferences" },
   { value: "appearance", icon: pageIcons.appearance, label: "settings.general.section.appearance" },
+  { value: "network", icon: pageIcons.network, label: "settings.tab.network" },
   { value: "notifications", icon: pageIcons.notifications, label: "settings.tab.notifications" },
   { value: "shortcuts", icon: pageIcons.shortcuts, label: "settings.tab.shortcuts" },
 ] as const
@@ -252,6 +254,9 @@ function RootSettings() {
       </Tabs.Content>
       <Tabs.Content value="appearance" class="settings-panel">
         <SettingsAppearance />
+      </Tabs.Content>
+      <Tabs.Content value="network" class="settings-panel">
+        <SettingsNetwork />
       </Tabs.Content>
       <Tabs.Content value="notifications" class="settings-panel">
         <SettingsNotifications />

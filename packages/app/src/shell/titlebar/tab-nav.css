@@ -150,7 +150,8 @@
   --tab-overlay: var(--v2-overlay-simple-overlay-pressed);
 }
 
-[data-titlebar-tab]:is(:hover, :has(:focus-visible), [data-state="pressed"], [data-status]) [data-slot="tab-close"] {
+/* The close backdrop belongs to the close button, so it only shows while the button is visible. */
+[data-titlebar-tab]:is(:hover, :has(:focus-visible)) [data-slot="tab-close"] {
   background: linear-gradient(var(--tab-overlay), var(--tab-overlay)), var(--tab-base);
 }
 
@@ -187,12 +188,6 @@
     )
     [data-slot="tab-link"] {
     --tab-title-fade-offset: var(--tab-link-inset);
-  }
-
-  [data-slot="vertical-tabs-sidebar"]
-    [data-titlebar-tab]:not(:hover, :has(:focus-visible), [data-status])
-    [data-slot="tab-close"] {
-    background: transparent;
   }
 }
 

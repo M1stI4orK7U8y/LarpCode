@@ -1,32 +1,28 @@
 ; LarpCode one-click installer. Bundles the Electron runtime, the desktop app,
-; shortcuts, and portable Tor (tor.exe + geoip under {app}\deps\tor\).
+; shortcuts, portable Tor (tor.exe + geoip under {app}\deps\tor\), curl-impersonate,
+; and the app-scoped WARP helpers (wireproxy + wgcf + usque under {app}\deps\warp\).
 ;
 ; One double-click, done. No separate OpenCode install is required: the app
 ; ships its own Electron bundle. The installer adds {app}\shortcuts to the
-; per-user PATH so `larpcode` works in new terminals. Tor is launched by the
-; sidecar on demand and rotated in place by the app's reset flow.
-;
-; History note: older builds bundled Cloudflare WARP and used
-; `warp-cli registration new` for egress rotation. WARP's free tier pins its
-; exit IP per Cloudflare colo for many accounts (empirically verified
-; 2026-11-08), so the rotation was a no-op on those users. Switched to
-; bundled portable Tor + SIGNAL NEWNYM for deterministic exit rotation.
+; per-user PATH so `larpcode` works in new terminals. Tor, wireproxy, wgcf, and
+; usque are launched on demand by the sidecar and stop with the app; the app's
+; Network settings own egress selection and rotation.
 ;
 ; Build with:  "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" LarpCode-Setup.iss
 ; Output:      dist\LarpCode-Setup.exe
 
 #define AppName       "LarpCode"
-; AppVersion: injected by the release workflow via ISCC `/DAppVersion=1.0.2`
+; AppVersion: injected by the release workflow via ISCC `/DAppVersion=1.1.0`
 ; so Add/Remove Programs and the file VersionInfo match the GitHub release tag
-; (`v1.0.2`). The fallback covers local builds that never set it.
+; (`v1.1.0`). The fallback covers local builds that never set it.
 #ifndef AppVersion
-  #define AppVersion "1.0.2"
+  #define AppVersion "1.1.0"
 #endif
 #define AppPublisher  "Tazmyan"
 #define AppURL        "https://github.com/Tazmyan/LarpCode"
 ; The primary launcher is the direct-launch .vbs (fast path: ~5s to window).
-; The in-app Reset pill runs the reset in-process; no separate reset shortcut
-; is installed.
+; The in-app Reset/Rotate action runs the reset in-process; no separate reset
+; shortcut is installed.
 #define AppExeName        "LarpCode.vbs"
 #define AppIconFile       "desktop-pkg\resources\icons\icon.ico"
 
@@ -106,13 +102,16 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 ; minutes. resources/ stays for the same reason (opencode-cli.exe, icons,
 ; metainfo files all have fixed names).
 Type: filesandordirs; Name: "{app}\desktop-pkg\out"
-; Tor is launched from {app}\deps\tor and keeps tor.exe locked. A previous
-; uninstaller left this folder behind with "some elements could not be
-; uninstalled"; [Files] then failed to replace the running exe. The pre-install
-; taskkill below stops it, and this delete removes the evidence before the
-; fresh copy lands.
-; curl-impersonate is short-lived, but a stalled request can leave the exe
-; open. Same treatment.
+; Tor, wireproxy, wgcf, and usque are launched from {app}\deps and keep their
+; binaries locked while the sidecar runs. A previous uninstaller left these folders
+; behind with "some elements could not be uninstalled"; [Files] then failed to
+; replace the running executables. The pre-install taskkill below stops every
+; process under {app}, and these deletes remove the stale copies before the
+; fresh target binaries land. curl-impersonate is short-lived, but a stalled
+; request can leave the exe open; same treatment.
+Type: filesandordirs; Name: "{app}\deps\warp"
+Type: filesandordirs; Name: "{app}\deps\tor"
+Type: filesandordirs; Name: "{app}\deps\impersonate"
 ; Also kill the per-user integrity cache under %LOCALAPPDATA%. If a user had
 ; a successful boot from an older install, that cache carries fingerprints
 ; for the OLD file set; the boot then takes the warm-path, skips the full
@@ -127,22 +126,33 @@ Type: files; Name: "{localappdata}\LarpCode\integrity-cache-*.json"
 
 [Files]
 Source: "app\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "deps\warp\wireproxy.exe"; DestDir: "{app}\deps\warp"; Flags: ignoreversion
+Source: "deps\warp\wgcf.exe"; DestDir: "{app}\deps\warp"; Flags: ignoreversion
+Source: "deps\warp\usque.exe"; DestDir: "{app}\deps\warp"; Flags: ignoreversion
+Source: "deps\warp\LICENSE.wireproxy"; DestDir: "{app}\deps\warp"; Flags: ignoreversion
+Source: "deps\warp\LICENSE.wgcf"; DestDir: "{app}\deps\warp"; Flags: ignoreversion
+Source: "deps\warp\LICENSE.usque"; DestDir: "{app}\deps\warp"; Flags: ignoreversion
 Source: "deps\impersonate\curl-impersonate.exe"; DestDir: "{app}\deps\impersonate"; Flags: ignoreversion
 Source: "deps\impersonate\LICENSE"; DestDir: "{app}\deps\impersonate"; Flags: ignoreversion
 Source: "deps\tor\tor.exe"; DestDir: "{app}\deps\tor"; Flags: ignoreversion
 Source: "deps\tor\geoip"; DestDir: "{app}\deps\tor"; Flags: ignoreversion
-; Portable Tor — ~17 MB total. tor.exe is a statically-linked single binary;
+; Userspace WARP helpers - wireproxy + wgcf + usque, ~30 MB total. wireproxy
+; runs as a local loopback HTTP/SOCKS5 proxy over a WireGuard profile generated
+; by wgcf; usque runs a local loopback HTTP CONNECT proxy for Cloudflare WARP
+; MASQUE; neither needs TUN, admin rights, or a system-wide WARP service. All
+; land under {app}\deps\warp\ which the sidecar's dependency resolver walks up
+; from process.execPath to find.
+; Portable Tor - ~17 MB total. tor.exe is a statically-linked single binary;
 ; geoip is the IPv4 country lookup table (tor runs fine without it, but with
 ; it, per-country exit-node selection works if we ever want to add it as a
-; pref). Both land under {app}\deps\tor\ which the sidecar's torBinaryPath()
-; walks up from process.execPath to find.
-; curl-impersonate — ~4 MB. earlier builds routes every opencode.ai request
-; through this binary so the ClientHello emitted on the wire matches a real
-; Chrome/Firefox/Safari/Edge rather than Bun's fixed BoringSSL fingerprint.
-; Cloudflare's Bot Management buckets by JA3/JA4; without this binary the
-; pill rotates nonces/UAs/IPs but Cloudflare still sees one invariant client.
-; Lands under {app}\deps\impersonate\ which larpcode-impersonate-fetch.ts
-; walks up from process.execPath to find.
+; pref). Both land under {app}\deps\tor\ which the sidecar's dependency
+; resolver walks up from process.execPath to find.
+; curl-impersonate — ~4 MB. opencode.ai requests route through this binary so
+; the ClientHello emitted on the wire matches a real Chrome/Firefox/Safari/Edge
+; rather than Bun's fixed BoringSSL fingerprint. Cloudflare's Bot Management
+; buckets by JA3/JA4; without this binary the route still works but Cloudflare
+; sees one invariant client. Lands under {app}\deps\impersonate\ which
+; larpcode-impersonate-fetch.ts walks up from process.execPath to find.
 
 [Icons]
 ; Primary shortcut - fast direct-launch of Electron, ~5s to window.
@@ -152,20 +162,21 @@ Name: "{group}\LarpCode"; Filename: "{app}\shortcuts\{#AppExeName}"; WorkingDir:
 ; roots so this never talks to an installed OpenCode's state. The installer adds
 ; {app}\shortcuts to the per-user PATH, so typing `larpcode` works too.
 Name: "{group}\LarpCode CLI"; Filename: "{cmd}"; Parameters: "/k ""{app}\shortcuts\larpcode.cmd"""; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\{#AppIconFile}"; Comment: "Open the LarpCode command line"
-; The usage reset pill lives inside the app; this build installs no separate
+; The usage reset action lives inside the app; this build installs no separate
 ; reset shortcut.
 Name: "{group}\Uninstall LarpCode"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\LarpCode"; Filename: "{app}\shortcuts\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppIconFile}"; Tasks: desktopicon; AppUserModelID: "ai.larpcode.desktop"
 
 [Run]
-; Egress rotation uses the bundled Tor at {app}\deps\tor\tor.exe. The sidecar
-; launches it on demand at the first reset click, so there's no install-time
-; init to do here — just the app launch below.
+; Egress is app-scoped: the sidecar launches the bundled Tor, wireproxy, wgcf,
+; and usque from {app}\deps on demand and stops them when LarpCode closes. Network
+; mode (Direct by default) is chosen in Settings > Network; there is no
+; install-time init or system-wide WARP service.
 ;
-; Older installers also silently installed Cloudflare WARP at this
-; step and called `warp-cli registration new` / `connect`. Users who upgrade
-; keep whatever WARP they already have; nothing here removes it. New installs
-; get Tor only.
+; Older installers may have silently installed Cloudflare WARP at this step
+; and called `warp-cli registration new` / `connect`. Upgrading keeps whatever
+; WARP the user already has; nothing here removes it, and LarpCode never uses
+; it.
 
 ; Open LarpCode at the end so the user sees it working immediately. The
 ; shortcut launches the bundled Electron + desktop-pkg under {app}.
@@ -285,12 +296,13 @@ begin
     RegDeleteValue(HKCU, 'Environment', 'Path');
 end;
 
-// Pre-install process kill. The sidecar (opencode-cli.exe) and the Electron
-// shell (electron.exe) BOTH hold file locks on binaries this installer needs
-// to overwrite. Inno Setup's own "close running applications" detector only
-// recognises processes registered in Add/Remove Programs — the sidecar and
-// its Electron host aren't, so a manual re-install (double-clicking the .exe
-// while the app is open) failed with:
+// Pre-install process kill. The sidecar (opencode-cli.exe), the Electron shell
+// (electron.exe), and the bundled egress helpers under {app}\deps (tor.exe,
+// wireproxy.exe, wgcf.exe, usque.exe) can hold file locks on binaries this installer
+// needs to overwrite. Inno Setup's own "close running applications" detector
+// only recognises processes registered in Add/Remove Programs — the sidecar
+// and its Electron host aren't, so a manual re-install (double-clicking the
+// .exe while the app is open) failed with:
 //
 //   Error 5: DeleteFile failed
 //   C:\Program Files\LarpCode\desktop-pkg\resources\opencode-cli.exe
@@ -298,10 +310,10 @@ end;
 //
 // Auto-updates (/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS) don't hit
 // this because the updater closes the main window and Electron tears down
-// its children; a manual re-install from the zip does. Killing both images
-// before the [Files] phase removes every handle. Hidden + non-fatal: a
-// taskkill with no matching process exits non-zero, which we swallow via
-// the result-ignore below.
+// its children; a manual re-install from the zip does. Killing the sidecar,
+// Electron, and any egress helpers under the install root before the [Files]
+// phase removes every handle. Hidden + non-fatal: a taskkill with no matching
+// process exits non-zero, which we swallow via the result-ignore below.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
@@ -310,8 +322,8 @@ begin
   if CurStep = ssInstall then begin
     // Kill only processes inside this install root. A global taskkill also
     // killed the upstream OpenCode sidecar (opencode-cli.exe) and unrelated
-    // Electron apps. The sidecar and its Electron host hold the files [Files]
-    // needs to replace.
+    // Electron apps. The sidecar, its Electron host, and the bundled egress
+    // helpers hold the files [Files] needs to replace.
     StopScript := ExpandConstant('{tmp}\larpcode-stop.ps1');
     SaveStringToFile(StopScript,
       'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("' +

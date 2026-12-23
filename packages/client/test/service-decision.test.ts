@@ -38,6 +38,19 @@ test("a compatible service is reused when ready, awaited while starting, and fai
   })
 })
 
+test("an executable identity mismatch replaces the service even at the same version", () => {
+  const info = { url: "http://127.0.0.1:4096", pid: 4242, version: "2.0.0", executable: "/stale/opencode" }
+  const ready = { ...service({ version: "2.0.0", state: "ready", compatible: true }), info }
+  const waiting = { ...service({ version: "2.0.0", state: "waiting", compatible: true }), info }
+  const match = {
+    version: "2.0.0",
+    match: (candidate: { readonly executable?: string }) => candidate.executable === "/current/opencode",
+  }
+
+  expect(decide(ready, match)).toEqual({ _tag: "replace", pty: "handoff" })
+  expect(decide(waiting, match)).toEqual({ _tag: "replace", pty: "clear" })
+})
+
 test("a version mismatch replaces the service, handing off terminals only when it is ready", () => {
   expect(decide(service({ version: "1.0.0", state: "ready", compatible: true }), { version: "2.0.0" })).toEqual({
     _tag: "replace",

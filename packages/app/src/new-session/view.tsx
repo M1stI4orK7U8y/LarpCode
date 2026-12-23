@@ -1,4 +1,5 @@
 import { useDialog } from "@opencode/ui/context/dialog"
+import { Button } from "@opencode/ui/button"
 import { Tooltip } from "@opencode/ui/tooltip"
 import { Icon } from "@opencode/ui/icon"
 import { Keybind } from "@opencode/ui/keybind"
@@ -174,13 +175,18 @@ export function NewSessionView(props: {
             />
           )}
         </Show>
-        <NewSessionTips selection={props.composer.model.selection} onDone={props.composer.restoreFocus} />
+        <NewSessionTips selection={props.composer.model.selection} onDone={props.composer.restoreFocus} onboarding={onboardingVisible()} onUsed={() => setOnboarding("used", true)} />
       </div>
     </div>
   )
 }
 
-function NewSessionTips(props: { selection: ComposerModel["model"]["selection"]; onDone: () => void }) {
+function NewSessionTips(props: {
+  selection: ComposerModel["model"]["selection"]
+  onDone: () => void
+  onboarding?: boolean
+  onUsed?: () => void
+}) {
   const language = useLanguage()
   const dialog = useDialog()
   const sdk = useWorkspaceLocation()
@@ -207,8 +213,30 @@ function NewSessionTips(props: { selection: ComposerModel["model"]["selection"];
     element: () => ref() ?? null,
   })
 
+  // LarpCode is the only available model source: the tip becomes an explicit free start.
+  const larpcode = createMemo(() => {
+    const connected = providers.connected()
+    const provider = connected.find((item) => item.id === "larpcode")
+
+    if (!provider?.models["free"]) return
+    if (connected.some((item) => item.id !== "larpcode" && Object.keys(item.models).length > 0)) return
+
+    return provider
+  })
+
+  const useLarpcode = () => {
+    if (!tip()) return
+
+    props.selection.set({ providerID: "larpcode", modelID: "free" }, { recent: true })
+    setProviderState("dismissedAt", Date.now())
+    props.onUsed?.()
+    props.onDone()
+  }
+
   const open = () => {
     if (!tip()) return
+
+    if (larpcode()) return useLarpcode()
 
     void import("@/providers/connect/dialog").then(({ DialogConnectProvider }) => {
       void dialog.show(() => (
@@ -226,39 +254,72 @@ function NewSessionTips(props: { selection: ComposerModel["model"]["selection"];
   return (
     <Show when={presence.present()}>
       <div class="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-10">
-        <div
-          ref={setRef}
-          data-component="new-session-tip"
-          data-visible={tip()}
-          class="group/new-session-tip pointer-events-auto relative flex h-6 max-w-full items-center transition-[opacity,transform] duration-[250ms] ease-[cubic-bezier(0.215,0.61,0.355,1)] motion-reduce:transition-none"
-          classList={{ "data-[visible=false]:animate-out fade-out slide-out-to-bottom-4": true }}
-        >
-          <button
-            type="button"
-            class="flex h-6 min-w-0 items-center rounded-[4px] pl-1.5 text-[13px] leading-text-compact tracking-[-0.04px] text-v2-text-text-faint transition-[background-color,color] duration-150 ease-in-out hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-muted focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:text-v2-text-text-muted focus-visible:outline-none"
-            onClick={open}
-          >
-            <span class="truncate">{language.t("home.providerTip")}</span>
-            <span class="flex size-6 shrink-0 items-center justify-center" aria-hidden="true">
-              <Icon name="chevron-down" size="small" class="-rotate-90" />
-            </span>
-          </button>
-          <Tooltip
-            class="hover-reveal absolute left-full top-0 flex h-6 w-7 items-center justify-end delay-0 duration-0 group-hover/new-session-tip:delay-[250ms] group-hover/new-session-tip:duration-150 group-hover/new-session-tip:opacity-100 focus-within:delay-0 focus-within:duration-0 focus-within:opacity-100"
-            placement="top"
-            openDelay={800}
-            value={language.t("common.dismiss")}
-          >
-            <button
-              type="button"
-              class="flex size-6 items-center justify-center rounded-[4px] text-v2-icon-icon-muted transition-[background-color,color] duration-150 ease-in-out hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-icon-icon-base focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:text-v2-icon-icon-base focus-visible:outline-none"
-              aria-label={language.t("common.dismiss")}
-              onClick={dismiss}
+        <Show
+          when={props.onboarding && larpcode()}
+          fallback={
+            <div
+              ref={setRef}
+              data-component="new-session-tip"
+              data-visible={tip()}
+              class="group/new-session-tip pointer-events-auto relative flex h-6 max-w-full items-center transition-[opacity,transform] duration-[250ms] ease-[cubic-bezier(0.215,0.61,0.355,1)] motion-reduce:transition-none"
+              classList={{ "data-[visible=false]:animate-out fade-out slide-out-to-bottom-4": true }}
             >
-              <Icon name="xmark-small" />
-            </button>
-          </Tooltip>
-        </div>
+              <button
+                type="button"
+                class="flex h-6 min-w-0 items-center rounded-[4px] pl-1.5 text-[13px] leading-text-compact tracking-[-0.04px] text-v2-text-text-faint transition-[background-color,color] duration-150 ease-in-out hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-muted focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:text-v2-text-text-muted focus-visible:outline-none"
+                onClick={open}
+              >
+                <span class="truncate">
+                  {language.t(larpcode() ? "home.providerTipFree" : "home.providerTip")}
+                </span>
+                <span class="flex size-6 shrink-0 items-center justify-center" aria-hidden="true">
+                  <Icon name="chevron-down" size="small" class="-rotate-90" />
+                </span>
+              </button>
+              <Tooltip
+                class="hover-reveal absolute left-full top-0 flex h-6 w-7 items-center justify-end delay-0 duration-0 group-hover/new-session-tip:delay-[250ms] group-hover/new-session-tip:duration-150 group-hover/new-session-tip:opacity-100 focus-within:delay-0 focus-within:duration-0 focus-within:opacity-100"
+                placement="top"
+                openDelay={800}
+                value={language.t("common.dismiss")}
+              >
+                <button
+                  type="button"
+                  class="flex size-6 items-center justify-center rounded-[4px] text-v2-icon-icon-muted transition-[background-color,color] duration-150 ease-in-out hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-icon-icon-base focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:text-v2-icon-icon-base focus-visible:outline-none"
+                  aria-label={language.t("common.dismiss")}
+                  onClick={dismiss}
+                >
+                  <Icon name="xmark-small" />
+                </button>
+              </Tooltip>
+            </div>
+          }
+        >
+          <div
+            ref={setRef}
+            data-component="new-session-larpcode-card"
+            class="pointer-events-auto w-full max-w-md rounded-xl border border-v2-border-border-base bg-v2-background-bg-layer-02 p-4 shadow-[var(--v2-elevation-raised)]"
+          >
+            <div class="flex flex-col gap-1">
+              <span class="text-[13px] font-[530] text-v2-text-text-base">
+                {language.t("home.larpcodeCard.title")}
+              </span>
+              <span class="text-[13px] text-v2-text-text-muted">
+                {language.t("home.larpcodeCard.description")}
+              </span>
+              <span class="text-[12px] leading-4 text-v2-text-text-faint">
+                {language.t("home.larpcodeCard.privacy")}
+              </span>
+            </div>
+            <div class="mt-3 flex items-center gap-2">
+              <Button size="small" variant="neutral" onClick={useLarpcode}>
+                {language.t("home.larpcodeCard.action")}
+              </Button>
+              <Button size="small" variant="ghost-muted" onClick={dismiss}>
+                {language.t("home.larpcodeCard.dismiss")}
+              </Button>
+            </div>
+          </div>
+        </Show>
       </div>
     </Show>
   )

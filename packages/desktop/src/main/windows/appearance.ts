@@ -12,7 +12,14 @@ import { emitIpcEvent } from "../ipc-events"
 import type { DesktopPaths } from "../paths"
 import { BACKGROUND_COLOR_KEY, PINCH_ZOOM_ENABLED_KEY, ZOOM_LEVEL_KEY } from "../storage/keys"
 import { getStore } from "../storage/store"
-import { platformFrame, savedBackgroundColor, storedZoomLevel, titlebarOverlay, tone } from "./defaults"
+import {
+  platformFrame,
+  savedBackgroundColor,
+  storedBackgroundColor,
+  storedZoomLevel,
+  titlebarOverlay,
+  tone,
+} from "./defaults"
 import { devToolsEnabled } from "../service/shield"
 
 const titlebarThemes = new WeakMap<BrowserWindow, Partial<TitlebarTheme>>()
@@ -33,11 +40,10 @@ export function windowAppearance(path: Path.Path, paths: DesktopPaths.Resolved) 
   return {
     title: "LarpCode",
     icon: iconPath(path, paths),
-    // The Clear theme reveals the desktop through #root, which requires a
-    // per-pixel transparent window. Opaque kits paint their base colour over
-    // the whole webview, so the transparency is invisible for them.
-    transparent: true,
-    backgroundColor: "#00000000",
+    // Every curated kit paints an opaque base. The window is never per-pixel
+    // transparent, so the compositor can keep it on the fast path.
+    transparent: false,
+    backgroundColor: storedBackgroundColor(),
     ...platformFrame(tone(), storedZoomLevel()),
     webPreferences: {
       preload: paths.preloadPath,
@@ -59,12 +65,15 @@ export function setDockIcon(path: Path.Path, paths: DesktopPaths.Resolved) {
 }
 
 export function setBackgroundColor(color: string) {
+  // The window is opaque now; ignore a stale transparent report from the
+  // removed Clear kit.
+  const opaque = color && color !== TRANSPARENT_BACKGROUND && color !== "transparent" ? color : storedBackgroundColor()
   // The renderer reports its theme background on every boot; electron-store rewrites and fsyncs the
   // settings file on each set, so only persist a change.
-  if (getBackgroundColor() !== color) getStore().set(BACKGROUND_COLOR_KEY, color)
-  backgroundColor = color
+  if (getBackgroundColor() !== opaque) getStore().set(BACKGROUND_COLOR_KEY, opaque)
+  backgroundColor = opaque
   BrowserWindow.getAllWindows().forEach((win) => {
-    win.setBackgroundColor(color)
+    win.setBackgroundColor(opaque)
 
     if (process.platform === "darwin") win.invalidateShadow()
   })

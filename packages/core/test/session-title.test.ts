@@ -607,6 +607,8 @@ it.effect("regenerates an existing title using the title agent", () =>
     expect(JSON.stringify(requests[0]?.messages)).toContain("Investigate the login failure")
     expect(JSON.stringify(requests[0]?.messages)).toContain("The actual issue is expired OAuth credentials.")
     expect(JSON.stringify(requests[0]?.messages)).toContain("Switch to fixing OAuth token refresh")
+    expect(JSON.stringify(requests[0]?.messages)).toContain("Current title: Original title")
+    expect(JSON.stringify(requests[0]?.messages)).toContain("Reply with only a different title.")
     expect(JSON.stringify(requests[0]?.messages)).not.toContain("Private reasoning that should not appear")
     expect((yield* store.get(sessionID))?.title).toBe("Generated Title")
   }),
@@ -633,6 +635,51 @@ it.effect("bounds regeneration context while preserving the original request and
     expect(content.text).not.toContain("OMITTED_OLD_CONTEXT")
   }),
 )
+
+it.effect("keeps the clipped regeneration context well formed", () =>
+  Effect.gen(function* () {
+    yield* enableTitleAgent
+    const sessionID = Session.ID.make("ses_title_regenerate_emoji")
+    yield* insertSession(sessionID, "Original title")
+    // The leading x puts both cuts, the original request's head and the recent conversation's tail, inside an emoji.
+    yield* prompt(sessionID, `x${"\u{1F600}".repeat(1_500)}`)
+    yield* prompt(sessionID, `x${"\u{1F600}".repeat(5_000)}`)
+
+    const title = yield* SessionTitle.Service
+    yield* title.generate(sessionID)
+
+    const content = requests[0]?.messages[0]?.content[0]
+    expect(content?.type).toBe("text")
+    if (content?.type !== "text") return
+    expect(content.text.length).toBeLessThanOrEqual(8_000)
+    expect(content.text.length).toBeGreaterThan(7_900)
+    expect(content.text.isWellFormed()).toBe(true)
+  }),
+)
+
+for (const [prefix, stored] of [
+  [95, `${"a".repeat(95)}\u{1F600}...`],
+  [96, `${"a".repeat(96)}...`],
+] as const)
+  it.effect(`clips a long generated title without splitting an emoji after ${prefix} letters`, () =>
+    Effect.gen(function* () {
+      yield* enableTitleAgent
+      titleStream = () =>
+        Stream.make(
+          LLMEvent.textDelta({ id: "title", text: `${"a".repeat(prefix)}\u{1F600}${"b".repeat(20)}` }),
+          LLMEvent.finish({ reason: { normalized: "stop" } }),
+        )
+      const sessionID = Session.ID.make(`ses_title_emoji_${prefix}`)
+      yield* insertSession(sessionID)
+      yield* prompt(sessionID, "Name this session")
+
+      const title = yield* SessionTitle.Service
+      yield* title.generate(sessionID)
+
+      const store = yield* SessionStore.Service
+      expect((yield* store.get(sessionID))?.title).toBe(stored)
+    }),
+  )
 
 it.effect("preserves the existing title when regeneration fails", () =>
   Effect.gen(function* () {
@@ -718,5 +765,34 @@ it.effect("preserves a manual rename completed while generation is in flight", (
     const store = yield* SessionStore.Service
     expect(requests).toHaveLength(1)
     expect((yield* store.get(sessionID))?.title).toBe("Manual title")
+  }),
+)
+
+it.effect("preserves a same-text manual rename completed while regeneration is in flight", () =>
+  Effect.gen(function* () {
+    yield* enableTitleAgent
+    const sessionID = Session.ID.make("ses_title_same_rename")
+    yield* insertSession(sessionID, "Same title")
+    yield* prompt(sessionID, "Generate this title")
+    const started = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    titleStream = () =>
+      Stream.unwrap(
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.as(successfulTitle()),
+        ),
+      )
+    const title = yield* SessionTitle.Service
+    const fiber = yield* title.generate(sessionID).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    const events = yield* Bus.Service
+    yield* events.publish(SessionEvent.Renamed, { sessionID, title: "Same title" })
+    yield* Deferred.succeed(release, undefined)
+    yield* Fiber.join(fiber)
+
+    const store = yield* SessionStore.Service
+    expect(requests).toHaveLength(1)
+    expect((yield* store.get(sessionID))?.title).toBe("Same title")
   }),
 )

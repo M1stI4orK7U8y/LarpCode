@@ -38,35 +38,6 @@ export type SplashMeta = {
   session_id: string
 }
 
-type Cell = {
-  char: string
-  mark: "text" | "full" | "mix" | "top"
-}
-
-function cells(line: string): Cell[] {
-  const list: Cell[] = []
-  for (const char of line) {
-    if (char === "_") {
-      list.push({ char: " ", mark: "full" })
-      continue
-    }
-
-    if (char === "^") {
-      list.push({ char: "▀", mark: "mix" })
-      continue
-    }
-
-    if (char === "~") {
-      list.push({ char: "▀", mark: "top" })
-      continue
-    }
-
-    list.push({ char, mark: "text" })
-  }
-
-  return list
-}
-
 function title(text: string | undefined, mono = false): string {
   if (!text) {
     return SPLASH_TITLE_FALLBACK
@@ -146,25 +117,12 @@ function draw(
     left: number
     top: number
     fg: ColorInput
-    shadow: ColorInput
     attrs?: number
   },
 ) {
   let x = input.left
-  for (const cell of cells(row)) {
-    if (cell.mark === "full" || cell.mark === "mix") {
-      push(lines, x, input.top, cell.char, input.fg, input.shadow, input.attrs)
-      x += 1
-      continue
-    }
-
-    if (cell.mark === "top") {
-      push(lines, x, input.top, cell.char, input.shadow, undefined, input.attrs)
-      x += 1
-      continue
-    }
-
-    push(lines, x, input.top, cell.char, input.fg, undefined, input.attrs)
+  for (const char of row) {
+    if (char !== " ") push(lines, x, input.top, char, input.fg, undefined, input.attrs)
     x += 1
   }
 }
@@ -175,7 +133,6 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
   const lines: Array<{ left: number; top: number; text: string; fg: ColorInput; bg?: ColorInput; attrs?: number }> = []
   const left = input.theme.left
   const right = input.theme.right
-  const leftShadow = input.theme.leftShadow
   const mark = input.mono ? ["[L]"] : go.right.slice(1)
   const top = 1
   const body_left = (mark[0]?.length ?? 0) + 2
@@ -191,7 +148,6 @@ function buildExit(input: SplashWriterInput, ctx: ScrollbackRenderContext): Scro
         left: 0,
         top: top + i,
         fg: left,
-        shadow: leftShadow,
       })
     }
 

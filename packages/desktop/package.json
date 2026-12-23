@@ -16,6 +16,7 @@
     "dev": "bun run script/dev.ts",
     "migration": "bun run script/migration.ts",
     "build": "bun run script/build.ts",
+    "generate:icons": "bun run script/generate-icons.ts",
     "pack": "bun run script/pack.ts",
     "preview": "electron-vite preview"
   },
@@ -30,12 +31,13 @@
   "devDependencies": {
     "@brendonovich/vite-plugin-opencode": "0.1.3",
     "@effect/platform-node": "catalog:",
+    "@fiahfy/icns": "0.0.7",
     "@hona/strobe": "catalog:",
     "@lydell/node-pty": "catalog:",
     "@opencode/app": "workspace:*",
+    "@opencode/client": "workspace:*",
     "@opencode/gui-plugins": "workspace:*",
     "@opencode/plugin": "workspace:*",
-    "@opencode/client": "workspace:*",
     "@opencode/schema": "workspace:*",
     "@opencode/ui": "workspace:*",
     "@sentry/solid": "catalog:",
@@ -51,6 +53,8 @@
     "electron-builder": "26.15.7",
     "electron-vite": "6.0.0-beta.1",
     "magic-string": "0.30.21",
+    "png-to-ico": "3.0.2",
+    "sharp": "0.35.5",
     "solid-js": "catalog:",
     "typescript": "catalog:",
     "vite": "8.2.4"

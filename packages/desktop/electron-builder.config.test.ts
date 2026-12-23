@@ -7,6 +7,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Configuration } from "electron-builder"
 import { getConfig } from "./electron-builder.config"
+import { macBundledBinaries } from "./script/bundled-deps"
 import { CLI_BINARIES, nodePtyPackage } from "./script/utils"
 
 // Use electron-builder's matcher so the tests also cover its glob and directory traversal semantics.
@@ -90,11 +91,34 @@ test("legacy Linux launcher stays hidden", async () => {
   expect(desktop).toContain("NoDisplay=true")
 })
 
+test.each([
+  ...channels.map(({ channel }) => ({ channel, env: undefined, expected: "VERSION" })),
+  ...channels.map(({ channel }) => ({ channel, env: "1.0.3", expected: "1.0.3" })),
+  ...channels.map(({ channel }) => ({ channel, env: "0.0.0-main-17403", expected: "VERSION" })),
+])("packaged version for $channel with OPENCODE_VERSION=$env", async ({ channel, env, expected }) => {
+  const previous = process.env.OPENCODE_VERSION
+  const rootVersion = (await Bun.file(path.join(import.meta.dirname, "../../VERSION")).text()).trim()
+  process.env.OPENCODE_CHANNEL = channel
+
+  if (env === undefined) delete process.env.OPENCODE_VERSION
+  else process.env.OPENCODE_VERSION = env
+
+  try {
+    expect(getConfig().extraMetadata?.version).toBe(expected === "VERSION" ? rootVersion : expected)
+  } finally {
+    delete process.env.OPENCODE_CHANNEL
+
+    if (previous === undefined) delete process.env.OPENCODE_VERSION
+    else process.env.OPENCODE_VERSION = previous
+  }
+})
+
 test.each(channels)("macOS bundle for $channel", ({ channel }) => {
   const config = load(channel)
-  expect(config.mac?.icon).toBe(channel === "prod" ? "resources/icons/icon.icon" : "resources/icons/icon.icns")
-  expect(config.dmg?.icon).toBe(channel === "prod" ? "resources/icons/icon.icns" : undefined)
-  // The prod override must keep the rest of the shared macOS settings.
+  expect(config.mac?.icon).toBe("resources/icons/icon.icns")
+  expect(config.dmg?.icon).toBeUndefined()
+  // All channels keep the shared macOS settings. Bundled egress helpers are
+  // listed only when staged for a macOS target (see bundled-deps tests).
   expect(config.mac?.target).toEqual(["dmg", "zip"])
 
   for (const key of [
@@ -106,13 +130,6 @@ test.each(channels)("macOS bundle for $channel", ({ channel }) => {
     "NSRemovableVolumesUsageDescription",
   ])
     expect(config.mac?.extendInfo?.[key], key).toMatch(/\S/)
-})
-
-test("the production Icon Composer package references its bundled artwork", async () => {
-  const icon = await Bun.file(path.join(import.meta.dirname, "icons/prod/icon.icon/icon.json")).json()
-  expect(icon["supported-platforms"]).toEqual({ squares: ["macOS"] })
-  const image = icon.groups[0].layers[0]["image-name"]
-  expect(await Bun.file(path.join(import.meta.dirname, "icons/prod/icon.icon/Assets", image)).exists()).toBe(true)
 })
 
 test("shared packaging defaults", async () => {
@@ -127,7 +144,22 @@ test("shared packaging defaults", async () => {
   expect(config.nsis?.include).toBe(include)
   expect(await Bun.file(include).exists()).toBe(true)
   expect(config.files).toContain("!resources/opencode-cli*")
-  expect(config.extraResources).toEqual([
+  expect(load("dev", "darwin-arm64").extraResources).toEqual([
+    { from: "resources/", to: "", filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"] },
+    { from: "../../installer/deps", to: "deps", filter: ["warp/**", "tor/**", "impersonate/**"] },
+  ])
+  expect(load("dev", "darwin-arm64").mac?.binaries).toEqual(
+    macBundledBinaries(path.join(import.meta.dirname, "../../installer/deps"), "darwin-arm64"),
+  )
+  expect(load("dev", "linux-x64").extraResources).toEqual([
+    { from: "resources/", to: "", filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"] },
+    { from: "../../installer/deps", to: "deps", filter: ["warp/**", "tor/**", "impersonate/**"] },
+  ])
+  expect(load("dev", "windows-x64").extraResources).toEqual([
+    { from: "resources/", to: "", filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"] },
+    { from: "../../installer/deps", to: "deps", filter: ["warp/**", "tor/**", "impersonate/**"] },
+  ])
+  expect(load("dev", "windows-arm64").extraResources).toEqual([
     { from: "resources/", to: "", filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"] },
   ])
 })

@@ -1,0 +1,10 @@
+{
+  "upstream": "https://github.com/anomalyco/opencode.git",
+  "branch": "dev",
+  "syncedCommit": null,
+  "syncedAt": null,
+  "checkedAt": null,
+  "latestCommit": null,
+  "latestAt": null,
+  "notes": "Fork history is squashed. Match anchor files against upstream (see VENDOR.md), then record the base commit with `bun script/upstream-sync.ts record <sha>`."
+}

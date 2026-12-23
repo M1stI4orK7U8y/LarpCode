@@ -1,11 +1,11 @@
 // LarpCode in-app auto-updater.
 //
 // Polls the public GitHub release feed for `update.json`, downloads the Inno
-// Setup installer to %TEMP%, verifies its sha256, and surfaces an in-app
-// toast via the renderer. Clicking "Install" closes the app and launches the
-// installer with /SILENT /CLOSEAPPLICATIONS /FORCEAPPLICATIONS so the running
-// electron is killed, files replaced, and the new version relaunched
-// automatically.
+// Setup installer to %TEMP%, verifies its sha256, and surfaces an update action
+// in the titlebar/About via the renderer. Clicking "Install update" closes the
+// app and launches the installer with /SILENT /CLOSEAPPLICATIONS
+// /FORCEAPPLICATIONS so the running electron is killed, files replaced, and the
+// new version relaunched automatically.
 //
 // Security properties:
 // - The feed is public and unauthenticated. No license key or machine id
@@ -18,15 +18,17 @@
 // What this does NOT do:
 // - No delta / block-diff updates (electron-updater supports those; we
 //   don't need them for a <400 MB payload, every few weeks).
-// - No scheduled auto-install without user consent. The user clicks the
-//   toast. We never run the installer silently in the background.
+// - No scheduled auto-install without user consent. The user clicks install.
+//   We never run the installer silently in the background.
 
-import { app, BrowserWindow, dialog, ipcMain } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, session } from "electron"
 import crypto from "node:crypto"
 import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { nativeT } from "../native/translations"
+import { VERSION } from "../constants"
 
 const POLL_INITIAL_DELAY_MS = 30_000
 const POLL_INTERVAL_MS = 6 * 60 * 60 * 1000
@@ -71,7 +73,9 @@ async function fetchLatest(): Promise<UpdateMeta | undefined> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
   try {
-    const resp = await fetch(UPDATE_FEED, {
+    // Use the app session so the desktop's WARP fail-closed/proxy lifecycle
+    // applies to updater traffic too. Node's global fetch bypasses it.
+    const resp = await session.defaultSession.fetch(UPDATE_FEED, {
       signal: controller.signal,
       headers: { "cache-control": "no-store" },
       redirect: "follow",
@@ -113,7 +117,7 @@ async function downloadVerify(meta: UpdateMeta): Promise<string | undefined> {
   const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS)
   let buf: Buffer
   try {
-    const resp = await fetch(meta.url, { signal: controller.signal })
+    const resp = await session.defaultSession.fetch(meta.url, { signal: controller.signal })
     if (!resp.ok) return undefined
     buf = Buffer.from(await resp.arrayBuffer())
   } catch {
@@ -152,11 +156,11 @@ function notifyRenderer(meta: UpdateMeta): void {
 
 async function tryUpdateCheck(): Promise<void> {
   // Already have a downloaded update waiting? Don't re-download; the
-  // renderer already has the toast. A newer version would still trigger
-  // a fresh download below after we compare.
+  // renderer already offers it. A newer version would still trigger a fresh
+  // download below after we compare.
   const meta = await fetchLatest()
   if (!meta) return
-  if (compareVersions(meta.version, app.getVersion()) <= 0) return
+  if (compareVersions(meta.version, VERSION) <= 0) return
   // Skip if this exact version is already downloaded.
   if (currentUpdate && currentUpdate.meta.version === meta.version && fs.existsSync(currentUpdate.installerPath)) {
     notifyRenderer(currentUpdate.meta)
@@ -204,13 +208,14 @@ export function registerUpdater(): void {
   ipcMain.handle(
     "larpcode:update-confirm",
     async (_, info: { version?: string }) => {
-      const version = info?.version || "latest"
+      const version = info?.version || currentUpdate?.meta.version
+      if (!version) return { ok: false }
       const r = await dialog.showMessageBox({
         type: "question",
-        title: "LarpCode update",
-        message: `Install version ${version}?`,
-        detail: "LarpCode will close and reopen.",
-        buttons: ["Install", "Later"],
+        title: nativeT("desktop.update.title"),
+        message: nativeT("desktop.update.message", { version }),
+        detail: nativeT("desktop.update.detail"),
+        buttons: [nativeT("desktop.update.install"), nativeT("desktop.update.later")],
         defaultId: 0,
         cancelId: 1,
         noLink: true,
@@ -219,12 +224,11 @@ export function registerUpdater(): void {
     },
   )
 
-  // Exposed to the renderer via preload. Powers the subtle top-middle
-  // version badge so the user always knows what they're on.
-  ipcMain.handle("larpcode:app-version", async () => app.getVersion())
+  // Exposed to the renderer via preload. Shown in the sidebar footer and About.
+  ipcMain.handle("larpcode:app-version", async () => VERSION)
 
   ipcMain.handle("larpcode:update-install", async () => {
-    if (!currentUpdate) return { ok: false, message: "no update ready" }
+    if (!currentUpdate) return { ok: false, message: nativeT("desktop.update.error.noUpdate") }
     // Guardrails against the silent-failure patterns that let a stuck install
     // read as "nothing happens" from the user's side.
     //
@@ -241,7 +245,7 @@ export function registerUpdater(): void {
     //      a non-zero exit. app.quit() would still fire, user sees window
     //      die, no new version. Watch for exit while we're still alive.
     if (!fs.existsSync(currentUpdate.installerPath)) {
-      return { ok: false, message: "installer missing (was it quarantined by antivirus?)" }
+      return { ok: false, message: nativeT("desktop.update.error.installerMissing") }
     }
 
     // The installer manifest is asInvoker (per-user), so no elevation is
@@ -255,7 +259,10 @@ export function registerUpdater(): void {
         windowsHide: true,
       })
     } catch (e) {
-      return { ok: false, message: `installer failed to start: ${(e as Error).message}` }
+      return {
+        ok: false,
+        message: nativeT("desktop.update.error.startFailed", { error: (e as Error).message }),
+      }
     }
     const spawnError = await new Promise<string | undefined>((resolve) => {
       const timer = setTimeout(() => resolve(undefined), 800)
@@ -264,7 +271,12 @@ export function registerUpdater(): void {
         resolve(cause.message)
       })
     })
-    if (spawnError) return { ok: false, message: `installer failed to start: ${spawnError}` }
+    if (spawnError) {
+      return {
+        ok: false,
+        message: nativeT("desktop.update.error.startFailed", { error: spawnError }),
+      }
+    }
     child.unref()
 
     // The per-user installer only kills processes under its own install root,

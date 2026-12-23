@@ -61,6 +61,7 @@ export const iconNames = [
   "llama",
   "kuae-cloud-coding-plan",
   "kimi-for-coding",
+  "larpcode",
   "kilo",
   "jiekou",
   "io-net",

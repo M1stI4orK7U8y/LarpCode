@@ -4,53 +4,50 @@ const src = await Bun.file(new URL("../public/lc-theme-preload.js", import.meta.
 
 const run = () => Function(src)()
 
-const setSystemDark = (matches: boolean) =>
-  Object.defineProperty(window, "matchMedia", {
-    value: () => ({ matches }) as MediaQueryList,
-    configurable: true,
-  })
-
 beforeEach(() => {
   document.head.innerHTML = ""
   document.documentElement.removeAttribute("data-theme")
   document.documentElement.removeAttribute("data-color-scheme")
+  document.documentElement.removeAttribute("data-larp-theme")
+  document.documentElement.removeAttribute("data-larp-appearance")
   document.documentElement.style.removeProperty("background-color")
   localStorage.clear()
-  setSystemDark(false)
 })
 
 describe("theme preload", () => {
   test.each([
-    { stored: undefined, systemDark: false, scheme: "light", background: "#fafafa" },
-    { stored: "dark", systemDark: false, scheme: "dark", background: "#080808" },
-    { stored: "light", systemDark: true, scheme: "light", background: "#fafafa" },
-    { stored: "system", systemDark: true, scheme: "dark", background: "#080808" },
-  ])(
-    "paints the default theme in $scheme for stored scheme $stored (system dark: $systemDark)",
-    ({ stored, systemDark, scheme, background }) => {
-      setSystemDark(systemDark)
-
-      if (stored) localStorage.setItem("opencode-color-scheme", stored)
-      run()
-
-      expect(document.documentElement.dataset.theme).toBe("oc-2")
-      expect(document.documentElement.dataset.colorScheme).toBe(scheme)
-      expect(document.documentElement.style.backgroundColor).toBe(background)
-    },
-  )
-
-  test.each([
-    { scheme: undefined, key: "opencode-theme-css-light", css: "--background-base:#fff;", expected: "light" },
-    { scheme: "dark", key: "opencode-theme-css-dark", css: "--background-base:#010203;", expected: "dark" },
-  ])("restores the cached $expected css of a custom theme", ({ scheme, key, css, expected }) => {
-    localStorage.setItem("opencode-theme-id", "nightowl")
-
-    if (scheme) localStorage.setItem("opencode-color-scheme", scheme)
-    localStorage.setItem(key, css)
+    { stored: undefined, theme: "graphite", family: "dark", background: "#101214" },
+    { stored: "larpcode-slate", theme: "slate", family: "dark", background: "#0d151c" },
+    { stored: "espresso", theme: "espresso", family: "dark", background: "#19120d" },
+    { stored: "paper", theme: "paper", family: "light", background: "#f8f7f3" },
+    { stored: "porcelain", theme: "porcelain", family: "light", background: "#fbf8f3" },
+    { stored: "mist", theme: "mist", family: "light", background: "#f2f8fc" },
+    { stored: "neon", theme: "slate", family: "dark", background: "#0d151c" },
+    { stored: "linen", theme: "paper", family: "light", background: "#f8f7f3" },
+    { stored: "sakura", theme: "porcelain", family: "light", background: "#fbf8f3" },
+    { stored: "cloud", theme: "mist", family: "light", background: "#f2f8fc" },
+    { stored: "clear", theme: "graphite", family: "dark", background: "#101214" },
+    { stored: "tokyonight", theme: "graphite", family: "dark", background: "#101214" },
+  ])("paints $stored as $theme in $family", ({ stored, theme, family, background }) => {
+    if (stored) localStorage.setItem("larpcode:theme", stored)
     run()
 
-    expect(document.documentElement.dataset.theme).toBe("nightowl")
-    expect(document.documentElement.dataset.colorScheme).toBe(expected)
-    expect(document.getElementById("lc-theme-preload")?.textContent).toContain(css)
+    expect(document.documentElement.dataset.theme).toBe(`larpcode-${theme}`)
+    expect(document.documentElement.dataset.colorScheme).toBe(family)
+    expect(document.documentElement.dataset.larpTheme).toBe(theme)
+    expect(document.documentElement.dataset.larpAppearance).toBe(family)
+    expect(document.documentElement.style.backgroundColor).toBe(background)
+    expect(localStorage.getItem("larpcode:theme")).toBe(theme)
+    expect(localStorage.getItem("opencode-theme-id")).toBe(`larpcode-${theme}`)
+    expect(localStorage.getItem("opencode-color-scheme")).toBe(family)
+    expect(document.getElementById("lc-theme-preload")).toBeNull()
+  })
+
+  test("normalizes a legacy vendor theme id", () => {
+    localStorage.setItem("opencode-theme-id", "nightowl")
+    run()
+
+    expect(document.documentElement.dataset.theme).toBe("larpcode-graphite")
+    expect(localStorage.getItem("larpcode:theme")).toBe("graphite")
   })
 })

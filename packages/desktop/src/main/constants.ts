@@ -5,10 +5,7 @@ type Channel = "local" | "dev" | "beta" | "prod"
 const raw = import.meta.env.OPENCODE_CHANNEL
 
 // LarpCode: default to "local" so the User-Agent sent to opencode.ai matches
-// the standalone CLI build (opencode/local/<ver>/opencode-cli). Opencode.ai
-// appears to apply looser free-tier limits to "local" (dev-tree) builds than
-// to the "dev" nightly channel, which is why the TUI from the same source
-// tree worked while the desktop was being rate-limited.
+// the standalone CLI build (opencode/local/<ver>/opencode-cli).
 export const CHANNEL: Channel = raw === "local" || raw === "dev" || raw === "beta" || raw === "prod" ? raw : "local"
 
 export const VERSION = app.isPackaged ? app.getVersion() : (process.env.OPENCODE_VERSION ?? app.getVersion())

@@ -13,6 +13,7 @@ export async function createAppFixture(
     height?: number
     state?: string
     channel?: string
+    version?: string
     config?: Config.Info
     args?: TuiInput["args"]
     fetch?: FetchHandler
@@ -43,7 +44,7 @@ export async function createAppFixture(
   const server = Bun.serve({ port: 0, fetch: (request) => calls.fetch(request) })
   const task = Effect.runPromise(
     run({
-      app: { name: "test", version: "test", channel: input.channel ?? "test" },
+      app: { name: "test", version: input.version ?? "test", channel: input.channel ?? "test" },
       server: { endpoint: { url: server.url.toString() } },
       config: {
         get: async () => config,

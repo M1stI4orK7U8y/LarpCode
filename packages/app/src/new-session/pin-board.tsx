@@ -17,27 +17,13 @@ import {
   type Pin,
 } from "./pin-board-machine"
 
-// The wordmark as a 78×14 pin grid: 1 = counter shadow, 2 = "open", 3 = "code".
-const GRID = [
-  "..................................................................33..........",
-  "..................................................................33..........",
-  "22222222..22222222..22222222..222222....33333333..33333333..33333333..33333333",
-  "22222222..22222222..22222222..222222....33333333..33333333..33333333..33333333",
-  "22....22..22....22..22....22..22....22..33........33....33..33....33..33....33",
-  "22....22..22....22..22....22..22....22..33........33....33..33....33..33....33",
-  "22111122..22111122..22222222..22111122..33111111..33111133..33111133..33333333",
-  "22111122..22111122..22222222..22111122..33111111..33111133..33111133..33333333",
-  "22111122..22111122..22111111..22111122..33111111..33111133..33111133..33111111",
-  "22111122..22111122..22111111..22111122..33111111..33111133..33111133..33111111",
-  "22222222..22222222..22222222..22111122..33333333..33333333..33333333..33333333",
-  "22222222..22222222..22222222..22111122..33333333..33333333..33333333..33333333",
-  "..........22..................................................................",
-  "..........22..................................................................",
-]
+import { PIN_BOARD_COLS, PIN_BOARD_GRID, PIN_BOARD_ROWS, PIN_BOARD_STARTER } from "./pin-board-grid"
 
-const COLS = 78
+const GRID = PIN_BOARD_GRID
 
-const ROWS = 14
+const COLS = PIN_BOARD_COLS
+
+const ROWS = PIN_BOARD_ROWS
 
 export type PinEntrance = "sweep" | "chain"
 
@@ -984,9 +970,9 @@ function mountPinBoard(
   }
 }
 
-// Radial chain-reaction from the starter pin in the "e" (column 75, row 3).
+// Radial chain-reaction from the starter pin in the "O" (column 55, row 3).
 function chainOf(p: Pin, age: number) {
-  const dist = Math.hypot(p.c - 75, (p.r - 3) * 1.4)
+  const dist = Math.hypot(p.c - PIN_BOARD_STARTER.column, (p.r - PIN_BOARD_STARTER.row) * 1.4)
   const u = (age - (dist / 76) * 0.62) / 0.36
 
   if (u <= 0) return 0
@@ -996,9 +982,9 @@ function chainOf(p: Pin, age: number) {
   return 1 - Math.pow(1 - u, 3)
 }
 
-// Reverse wave reeling pins from left ("o") back into the "e" hole when the lodger is tucked back in.
+// Reverse wave reeling pins from left ("L") back into the "O" counter when the lodger is tucked back in.
 function closeOf(p: Pin, closeAge: number) {
-  const dist = Math.hypot(p.c - 75, (p.r - 3) * 1.4)
+  const dist = Math.hypot(p.c - PIN_BOARD_STARTER.column, (p.r - PIN_BOARD_STARTER.row) * 1.4)
   const u = (closeAge - (0.32 + ((76 - dist) / 76) * 0.48)) / 0.32
 
   if (u <= 0) return 1

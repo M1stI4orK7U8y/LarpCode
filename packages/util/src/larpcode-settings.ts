@@ -8,24 +8,36 @@ import { roots } from "#global-roots"
 // restart. Missing file means the defaults below.
 const FILE = path.join(roots("opencode").data, "larpcode-settings.json")
 
-export type Egress = "warp" | "tor"
-export type Key = "autoRotate" | "freeFallback" | "forceTor" | "egress"
+export type Egress = "direct" | "warp" | "tor"
+export type WarpProtocol = "wireguard" | "masque"
+export type Key = "autoRotate" | "forceTor" | "egress" | "warpProtocol"
 export type Source = "env" | "file" | "default"
+
+export const DEFAULT_AUTO_JB_CATALOG_URL =
+  "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json"
 
 export type Stored = {
   autoRotate?: boolean
   autoRotateMaxPerHour?: number
-  freeFallback?: boolean
   forceTor?: boolean
   egress?: Egress
+  warpProtocol?: WarpProtocol
+  resumeAfterRotation?: boolean
+  egressIdentity?: boolean
+  autoJbCatalogUrl?: string
+  autoJbCatalogTtlHours?: number
 }
 
 export type Resolved = {
   autoRotate: boolean
   autoRotateMaxPerHour: number
-  freeFallback: boolean
   forceTor: boolean
   egress: Egress
+  warpProtocol: WarpProtocol
+  resumeAfterRotation: boolean
+  egressIdentity: boolean
+  autoJbCatalogUrl: string
+  autoJbCatalogTtlHours: number
 }
 
 export type Patch = Partial<Resolved>
@@ -33,9 +45,13 @@ export type Patch = Partial<Resolved>
 export const Defaults: Resolved = {
   autoRotate: true,
   autoRotateMaxPerHour: 30,
-  freeFallback: true,
   forceTor: false,
-  egress: "warp",
+  egress: "direct",
+  warpProtocol: "masque",
+  resumeAfterRotation: true,
+  egressIdentity: false,
+  autoJbCatalogUrl: DEFAULT_AUTO_JB_CATALOG_URL,
+  autoJbCatalogTtlHours: 6,
 }
 
 export function filePath() {
@@ -71,9 +87,26 @@ function envNumber(name: string): number | undefined {
   return Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined
 }
 
+function isEgress(value: unknown): value is Egress {
+  return value === "direct" || value === "warp" || value === "tor"
+}
+
 function envEgress(name: string): Egress | undefined {
   const value = process.env[name]?.trim().toLowerCase()
-  return value === "warp" || value === "tor" ? value : undefined
+  return isEgress(value) ? value : undefined
+}
+
+function isWarpProtocol(value: unknown): value is WarpProtocol {
+  return value === "wireguard" || value === "masque"
+}
+
+function envWarpProtocol(name: string): WarpProtocol | undefined {
+  const value = process.env[name]?.trim().toLowerCase()
+  return isWarpProtocol(value) ? value : undefined
+}
+
+function storedWarpProtocol(value: unknown): WarpProtocol | undefined {
+  return isWarpProtocol(value) ? value : undefined
 }
 
 function storedBool(value: unknown): boolean | undefined {
@@ -85,7 +118,26 @@ function storedNumber(value: unknown): number | undefined {
 }
 
 function storedEgress(value: unknown): Egress | undefined {
-  return value === "warp" || value === "tor" ? value : undefined
+  return isEgress(value) ? value : undefined
+}
+
+function storedString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined
+}
+
+function envString(name: string): string | undefined {
+  const value = process.env[name]
+  return value === undefined ? undefined : value.trim()
+}
+
+function validCatalogUrl(value: string): boolean {
+  if (value === "") return true
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" || url.protocol === "http:"
+  } catch {
+    return false
+  }
 }
 
 export function resolved(): Resolved {
@@ -98,16 +150,36 @@ export function resolved(): Resolved {
     envEgress("LARPCODE_EGRESS") ??
     (forced === true ? "tor" : forced === false ? "warp" : undefined) ??
     storedEgress(state.egress) ??
-    (storedBool(state.forceTor) === true ? "tor" : Defaults.egress)
+    (storedBool(state.forceTor) === true ? "tor" : storedBool(state.forceTor) === false ? "warp" : Defaults.egress)
+  const envCatalogUrl = envString("LARPCODE_AUTO_JB_CATALOG_URL")
+  const storedCatalogUrl = storedString(state.autoJbCatalogUrl)
+  const catalogUrl =
+    envCatalogUrl !== undefined && validCatalogUrl(envCatalogUrl)
+      ? envCatalogUrl
+      : storedCatalogUrl !== undefined && validCatalogUrl(storedCatalogUrl)
+        ? storedCatalogUrl
+        : Defaults.autoJbCatalogUrl
   return {
     autoRotate: envBool("LARPCODE_AUTO_ROTATE") ?? storedBool(state.autoRotate) ?? Defaults.autoRotate,
     autoRotateMaxPerHour:
       envNumber("LARPCODE_AUTO_ROTATE_MAX_PER_HOUR") ??
       storedNumber(state.autoRotateMaxPerHour) ??
       Defaults.autoRotateMaxPerHour,
-    freeFallback: envBool("LARPCODE_FREE_FALLBACK") ?? storedBool(state.freeFallback) ?? Defaults.freeFallback,
     forceTor: egress === "tor",
     egress,
+    warpProtocol:
+      envWarpProtocol("LARPCODE_WARP_PROTOCOL") ?? storedWarpProtocol(state.warpProtocol) ?? Defaults.warpProtocol,
+    resumeAfterRotation:
+      envBool("LARPCODE_RESUME_AFTER_ROTATION") ??
+      storedBool(state.resumeAfterRotation) ??
+      Defaults.resumeAfterRotation,
+    egressIdentity:
+      envBool("LARPCODE_EGRESS_IDENTITY") ?? storedBool(state.egressIdentity) ?? Defaults.egressIdentity,
+    autoJbCatalogUrl: catalogUrl,
+    autoJbCatalogTtlHours:
+      envNumber("LARPCODE_AUTO_JB_CATALOG_TTL_HOURS") ??
+      storedNumber(state.autoJbCatalogTtlHours) ??
+      Defaults.autoJbCatalogTtlHours,
   }
 }
 
@@ -121,26 +193,59 @@ export function sources(): Record<Key, Source> {
       : storedEgress(state.egress) !== undefined || storedBool(state.forceTor) !== undefined
         ? "file"
         : "default"
+  const warpProtocolSource: Source =
+    envWarpProtocol("LARPCODE_WARP_PROTOCOL") !== undefined
+      ? "env"
+      : storedWarpProtocol(state.warpProtocol) !== undefined
+        ? "file"
+        : "default"
   return {
     autoRotate: source("LARPCODE_AUTO_ROTATE", state.autoRotate),
-    freeFallback: source("LARPCODE_FREE_FALLBACK", state.freeFallback),
     forceTor: egressSource,
     egress: egressSource,
+    warpProtocol: warpProtocolSource,
   }
 }
 
 export function set(patch: Patch): Resolved {
   const current = read()
-  const next: Stored = { ...current }
+  // Copy only recognized fields so stale or removed keys disappear from the
+  // file on the next write.
+  const next: Stored = {
+    autoRotate: storedBool(current.autoRotate),
+    autoRotateMaxPerHour: storedNumber(current.autoRotateMaxPerHour),
+    forceTor: storedBool(current.forceTor),
+    egress: storedEgress(current.egress),
+    warpProtocol: storedWarpProtocol(current.warpProtocol),
+    resumeAfterRotation: storedBool(current.resumeAfterRotation),
+    egressIdentity: storedBool(current.egressIdentity),
+    autoJbCatalogUrl: storedString(current.autoJbCatalogUrl),
+    autoJbCatalogTtlHours: storedNumber(current.autoJbCatalogTtlHours),
+  }
   if (patch.autoRotate !== undefined) next.autoRotate = Boolean(patch.autoRotate)
-  if (patch.freeFallback !== undefined) next.freeFallback = Boolean(patch.freeFallback)
+  if (patch.resumeAfterRotation !== undefined) next.resumeAfterRotation = Boolean(patch.resumeAfterRotation)
+  if (patch.egressIdentity !== undefined) next.egressIdentity = Boolean(patch.egressIdentity)
+  if (patch.autoJbCatalogUrl !== undefined) {
+    const value = String(patch.autoJbCatalogUrl).trim()
+    if (!validCatalogUrl(value)) throw new Error("autoJbCatalogUrl must be an http(s) URL or empty")
+    next.autoJbCatalogUrl = value
+  }
+  if (patch.autoJbCatalogTtlHours !== undefined) {
+    const value = Number(patch.autoJbCatalogTtlHours)
+    if (!Number.isFinite(value) || value < 1) throw new Error("autoJbCatalogTtlHours must be at least 1")
+    next.autoJbCatalogTtlHours = Math.floor(value)
+  }
   if (patch.egress !== undefined) {
-    if (patch.egress !== "warp" && patch.egress !== "tor") throw new Error("egress must be warp or tor")
+    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, or tor")
     next.egress = patch.egress
     next.forceTor = patch.egress === "tor"
   } else if (patch.forceTor !== undefined) {
     next.forceTor = Boolean(patch.forceTor)
     next.egress = patch.forceTor ? "tor" : "warp"
+  }
+  if (patch.warpProtocol !== undefined) {
+    if (!isWarpProtocol(patch.warpProtocol)) throw new Error("warpProtocol must be wireguard or masque")
+    next.warpProtocol = patch.warpProtocol
   }
   if (patch.autoRotateMaxPerHour !== undefined) {
     const value = Number(patch.autoRotateMaxPerHour)

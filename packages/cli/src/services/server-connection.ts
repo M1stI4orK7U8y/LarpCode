@@ -25,6 +25,26 @@ export type Resolved = {
 }
 
 export const resolve = Effect.fn("cli.server-connection.resolve")(function* (args: Args = {}) {
+  const resolved = yield* resolveInner(args)
+  yield* refreshClientEgressEndpoint(resolved.endpoint)
+  return resolved
+})
+
+/** Refresh this process's egress router from the reachable server before external fetches (upgrade, auth). */
+export const refreshClientEgress = Effect.fn("cli.server-connection.refresh-client-egress")(function* () {
+  const options = yield* ServiceConfig.options({ checkVersion: false })
+  const endpoint = yield* Service.discover(options)
+  if (!endpoint) return
+  yield* refreshClientEgressEndpoint(endpoint)
+})
+
+const refreshClientEgressEndpoint = (endpoint: Endpoint) =>
+  Effect.promise(async () => {
+    const { refreshEgressClient } = await import("@opencode/util/larpcode-egress-client")
+    await refreshEgressClient({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
+  }).pipe(Effect.ignore)
+
+const resolveInner = Effect.fnUntraced(function* (args: Args = {}) {
   const serverFlag = yield* Effect.serviceOption(ServerFlag).pipe(Effect.map(Option.flatten))
   const standaloneFlag = yield* Effect.serviceOption(StandaloneFlag)
   const server = args.server ?? Option.getOrUndefined(serverFlag)

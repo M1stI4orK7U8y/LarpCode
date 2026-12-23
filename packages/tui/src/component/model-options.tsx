@@ -23,7 +23,8 @@ export function sortModelOptions<
 >(options: T[], grouped = true) {
   return options.toSorted((a, b) => {
     const provider = grouped
-      ? Number(b.providerID === "opencode-go") - Number(a.providerID === "opencode-go") ||
+      ? Number(b.providerID === "larpcode") - Number(a.providerID === "larpcode") ||
+        Number(b.providerID === "opencode-go") - Number(a.providerID === "opencode-go") ||
         Number(b.providerID === "opencode") - Number(a.providerID === "opencode")
       : 0
     if (provider !== 0) return provider
@@ -35,8 +36,14 @@ export function sortModelOptions<
   })
 }
 
-export function isFreeModel(model: { cost: ReadonlyArray<{ input: number }> }) {
-  return model.cost.length > 0 && model.cost.every((cost) => cost.input === 0)
+export const LARPCODE_GROUP_LABEL = "LarpCode \u00b7 No account"
+
+export function isFreeModel(model: {
+  providerID?: string
+  cost?: ReadonlyArray<{ input: number }>
+}) {
+  if (model.providerID === "larpcode") return !model.cost?.length || model.cost.every((cost) => cost.input === 0)
+  return !!model.cost?.length && model.cost.every((cost) => cost.input === 0)
 }
 
 /** The favorite marker. A styled span keeps its color on the highlighted row, where plain trailing text turns secondary. */

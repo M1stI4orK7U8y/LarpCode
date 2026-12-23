@@ -12,7 +12,7 @@ import { modelPreferenceKey } from "../model-preference"
 import { useLocation } from "../context/location"
 import { useNewDesigns } from "../config"
 import { DialogFreeModels } from "./dialog-model-free"
-import { FavoriteMarker, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
+import { FavoriteMarker, isFreeModel, LARPCODE_GROUP_LABEL, prioritizeFavorites, sortModelOptions } from "./model-options"
 
 export function DialogModel(props: { providerID?: string }) {
   const local = useLocal()
@@ -74,7 +74,7 @@ function DialogConnectedModels(props: {
   }
   // OpenCode's own free models get their own group at the end of the list instead of joining "OpenCode".
   const freeGroup = (model: ModelInfo) =>
-    newDesigns() && !props.providerID && model.providerID === "opencode" && isFreeModel(model)
+    newDesigns() && !props.providerID && (model.providerID === "opencode" || model.providerID === "larpcode") && isFreeModel(model)
 
   const connected = useConnected()
   const providers = createMemo(
@@ -135,8 +135,21 @@ function DialogConnectedModels(props: {
             providerName: provider?.name ?? model.providerID,
             title: model.name,
             releaseDate: model.time.released,
-            description: newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
-            category: connected() ? (freeGroup(model) ? "Free" : (provider?.name ?? model.providerID)) : undefined,
+            description:
+              model.providerID === "larpcode"
+                ? LARPCODE_GROUP_LABEL
+                : newDesigns()
+                  ? undefined
+                  : favorite
+                    ? "(Favorite)"
+                    : undefined,
+            category: connected()
+              ? model.providerID === "larpcode"
+                ? LARPCODE_GROUP_LABEL
+                : freeGroup(model)
+                  ? "Free"
+                  : (provider?.name ?? model.providerID)
+              : undefined,
             footer: trailing(model, favorite),
             free: isFreeModel(model),
             onSelect() {
@@ -180,7 +193,8 @@ function DialogConnectedModels(props: {
     return [
       ...favoriteOptions,
       ...recentOptions,
-      ...modelOptions.filter((option) => option.category !== "Free"),
+      ...modelOptions.filter((option) => option.category !== "Free" && option.category !== LARPCODE_GROUP_LABEL),
+      ...modelOptions.filter((option) => option.category === LARPCODE_GROUP_LABEL),
       ...modelOptions.filter((option) => option.category === "Free"),
     ]
   })

@@ -1,5 +1,8 @@
-/** Models that cost nothing use OpenCode's shared free pool and need no account. */
-export function isFreeModel(model: { cost?: ReadonlyArray<{ input: number }> } | undefined) {
+/** Models that cost nothing need no account: opencode's free pool and the keyless LarpCode provider. */
+export function isFreeModel(
+  model: { providerID?: string; cost?: ReadonlyArray<{ input: number }> } | undefined,
+) {
+  if (model?.providerID === "larpcode") return !model.cost?.length || model.cost.every((cost) => cost.input === 0)
   return !!model?.cost?.length && model.cost.every((cost) => cost.input === 0)
 }
 
@@ -10,7 +13,12 @@ export function isFreeModel(model: { cost?: ReadonlyArray<{ input: number }> } |
  * keep working without a stored credential, as do local providers that never ask for one.
  */
 export function missingModelCredentials(input: {
-  readonly model?: { readonly cost?: ReadonlyArray<{ readonly input: number }> | undefined } | undefined
+  readonly model?:
+    | {
+        readonly providerID?: string
+        readonly cost?: ReadonlyArray<{ readonly input: number }> | undefined
+      }
+    | undefined
   readonly provider:
     | {
         readonly integrationID?: string | undefined

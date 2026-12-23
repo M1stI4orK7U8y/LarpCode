@@ -1,7 +1,9 @@
-import { createEffect, createMemo, createSignal, onMount, untrack, type Accessor } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type Accessor } from "solid-js"
 import type { ConfigShellOption } from "@opencode/client/promise"
 import type { ColorScheme } from "@opencode/ui/theme/context"
-import { useTheme } from "@opencode/ui/theme/context"
+import { KITS, readSchemePreference, themeKit } from "@/larpcode-themes"
+import { LARPCODE_COPY } from "@/larpcode-copy"
+import { applyScheme, applyThemeSelection, readTheme } from "@/larpcode-theme-runtime"
 import {
   monoDefault,
   monoFontFamily,
@@ -148,20 +150,53 @@ export function createAppearanceSettingsController() {
   const settings = useSettings()
   const platform = usePlatform()
   const language = useLanguage()
-  const theme = useTheme()
-  const themes = createMemo(() => theme.ids().map((id) => ({ id, name: theme.name(id) })))
+  const [tick, setTick] = createSignal(0)
+  const bump = () => setTick((value) => value + 1)
 
-  onMount(() => void theme.loadThemes())
+  onMount(() => {
+    window.addEventListener("larpcode:theme-changed", bump)
+    window.addEventListener("larpcode:scheme-changed", bump)
+    onCleanup(() => {
+      window.removeEventListener("larpcode:theme-changed", bump)
+      window.removeEventListener("larpcode:scheme-changed", bump)
+    })
+  })
+
+  const themes = createMemo(() => {
+    tick()
+    return KITS.map((kit) => ({
+      id: kit.id,
+      name: language.t(
+        `user.theme.${kit.id}.label` as Extract<
+          keyof typeof LARPCODE_COPY,
+          `user.theme.${string}.label` | `user.theme.${string}.tagline`
+        >,
+      ),
+      tagline: language.t(
+        `user.theme.${kit.id}.tagline` as Extract<
+          keyof typeof LARPCODE_COPY,
+          `user.theme.${string}.label` | `user.theme.${string}.tagline`
+        >,
+      ),
+    }))
+  })
 
   return {
     scheme: {
-      current: theme.colorScheme,
-      select: (value: ColorScheme) => theme.setColorScheme(value),
+      current: createMemo<ColorScheme>(() => {
+        tick()
+        return readSchemePreference()
+      }),
+      select: (value: ColorScheme) => applyScheme(value),
     },
     theme: {
       options: themes,
-      current: createMemo(() => themes().find((option) => option.id === theme.themeId())),
-      select: (option: { id: string } | null) => option && theme.setTheme(option.id),
+      current: createMemo(() => {
+        tick()
+        const kit = themeKit(document.documentElement.dataset.larpTheme ?? readTheme())
+        return themes().find((option) => option.id === kit.id)
+      }),
+      select: (option: { id: string } | null) => option && applyThemeSelection(option.id),
     },
     zoom: {
       available: () => platform.zoomLevel !== undefined,

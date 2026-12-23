@@ -35,4 +35,26 @@ describe("cleanStages", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test("keeps the current and running executables and removes stale identity copies", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "opencode-cli-stages-"))
+
+    try {
+      const current = path.join(root, "2.0.20")
+      mkdirSync(current)
+      writeFileSync(path.join(current, "opencode-cli-new"), "new")
+      writeFileSync(path.join(current, "opencode-cli-old"), "old")
+      writeFileSync(path.join(current, "opencode-cli-stale.123.tmp"), "tmp")
+
+      await Effect.runPromise(
+        cleanStages(path.join(current, "opencode-cli-new"), { keepFiles: ["opencode-cli-old"] }).pipe(
+          Effect.provide(Layer.mergeAll(NodeFileSystem.layer, NodePath.layer)),
+        ),
+      )
+
+      expect(readdirSync(current).sort()).toEqual(["opencode-cli-new", "opencode-cli-old"])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

@@ -73,6 +73,10 @@ export function useServer() {
   return { ctx: { data: fallbackData, handoff: fallbackHandoff } }
 }
 
+export function tryUseServer() {
+  return useContext(ServerContext)
+}
+
 export function useData() {
   return useServer().ctx.data
 }

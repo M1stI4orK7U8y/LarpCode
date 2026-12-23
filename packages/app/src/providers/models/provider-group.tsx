@@ -9,6 +9,7 @@ import { createMemo, For, Match, Show, Switch } from "solid-js"
 import { consoleProviderGroup, consoleProviderName } from "@/providers/catalog/console"
 import { OpenCodeLogo } from "@/providers/opencode-logo"
 import { useLanguage } from "@/runtime/i18n/language"
+import { ExternalLink } from "@/runtime/platform/external-link"
 import customManagedProvider from "@/providers/custom-managed-provider.svg"
 import "@/settings/settings.css"
 
@@ -19,6 +20,29 @@ type ModelItem = { provider: ModelProvider & { integrationID?: string }; cost?: 
 type ModelGroup<T> = { category: string; items: T[] }
 
 export const CONSOLE_GROUP_KEY = "console:opencode"
+export const LARPCODE_DETAILS_URL = "https://kilocode.ai/docs/gateway"
+
+/** Keyless built-in provider copy: no account, backed by Kilo Free, and the upstream logging caveat. */
+export function LarpcodeDisclosure(props: { class?: string; privacy?: boolean }) {
+  const language = useLanguage()
+
+  return (
+    <span class={props.class} data-slot="larpcode-disclosure">
+      <span>{language.t("dialog.provider.larpcode.note")}</span>
+      <span aria-hidden="true"> · </span>
+      <ExternalLink
+        href={LARPCODE_DETAILS_URL}
+        class="text-v2-text-text-muted no-underline hover:text-v2-text-text-base focus-visible:outline focus-visible:outline-2"
+        onClick={(event) => event.stopPropagation()}
+      >
+        {language.t("dialog.provider.larpcode.details")}
+      </ExternalLink>
+      <Show when={props.privacy}>
+        <span class="block text-v2-text-text-muted">{language.t("dialog.provider.larpcode.privacy")}</span>
+      </Show>
+    </span>
+  )
+}
 
 function CustomManagedProviderIcon(props: { class?: string }) {
   return <img data-component="custom-managed-provider-icon" src={customManagedProvider} alt="" class={props.class} />
@@ -95,27 +119,39 @@ export function ProviderModelSections<T extends ModelItem>(props: {
       ? language.t("provider.connect.opencode.freeName")
       : group.items[0].provider.name
 
-  function Header(input: { id: string; icon: JSX.Element; title: JSX.Element; badge?: string; action?: JSX.Element }) {
+  function Header(input: {
+    id: string
+    icon: JSX.Element
+    title: JSX.Element
+    badge?: string
+    action?: JSX.Element
+    description?: JSX.Element
+  }) {
     return (
-      <h3 class="settings-models-group-header" classList={{ "justify-between": !!input.action }}>
-        <button
-          type="button"
-          class="settings-models-group-trigger"
-          aria-expanded={props.expanded(input.id)}
-          disabled={props.disabled}
-          onClick={() => props.onExpandedChange(input.id, !props.expanded(input.id))}
-        >
-          <span class="settings-models-group-chevron">
-            <Icon name="chevron-down" size="small" classList={{ collapsed: !props.expanded(input.id) }} />
-          </span>
-          <span class="settings-models-group-label">
-            {input.icon}
-            <bdi class="settings-models-group-title">{input.title}</bdi>
-            <Show when={input.badge}>{(badge) => <Badge>{badge()}</Badge>}</Show>
-          </span>
-        </button>
-        {input.action}
-      </h3>
+      <div class="settings-models-group-heading">
+        <h3 class="settings-models-group-header" classList={{ "justify-between": !!input.action }}>
+          <button
+            type="button"
+            class="settings-models-group-trigger"
+            aria-expanded={props.expanded(input.id)}
+            disabled={props.disabled}
+            onClick={() => props.onExpandedChange(input.id, !props.expanded(input.id))}
+          >
+            <span class="settings-models-group-chevron">
+              <Icon name="chevron-down" size="small" classList={{ collapsed: !props.expanded(input.id) }} />
+            </span>
+            <span class="settings-models-group-label">
+              {input.icon}
+              <bdi class="settings-models-group-title">{input.title}</bdi>
+              <Show when={input.badge}>{(badge) => <Badge>{badge()}</Badge>}</Show>
+            </span>
+          </button>
+          {input.action}
+        </h3>
+        <Show when={input.description}>
+          {(description) => <div class="settings-models-group-description">{description()}</div>}
+        </Show>
+      </div>
     )
   }
 
@@ -137,6 +173,16 @@ export function ProviderModelSections<T extends ModelItem>(props: {
                     id={group().category}
                     icon={<ProviderModelIcon provider={group().items[0].provider} class="shrink-0" />}
                     title={name(group())}
+                    badge={
+                      group().items[0].provider.id === "larpcode"
+                        ? language.t("dialog.provider.larpcode.badge")
+                        : undefined
+                    }
+                    description={
+                      group().items[0].provider.id === "larpcode" ? (
+                        <LarpcodeDisclosure class="flex flex-wrap items-center gap-1" privacy />
+                      ) : undefined
+                    }
                     action={props.action?.(group())}
                   />
                   <Show when={props.expanded(group().category)}>{props.rows(group().items)}</Show>
@@ -219,6 +265,9 @@ export function ProviderModelGroup(props: {
           <span class="provider-model-group-label">
             <ProviderModelIcon provider={props.provider} class="shrink-0" />
             <bdi class="provider-model-group-title">{props.name ?? props.provider.name}</bdi>
+            <Show when={props.provider.id === "larpcode"}>
+              <Badge>{language.t("dialog.provider.larpcode.badge")}</Badge>
+            </Show>
             <Icon
               name="chevron-down"
               size="small"
@@ -252,6 +301,9 @@ export function ProviderModelGroup(props: {
           )}
         </Show>
       </h3>
+      <Show when={props.provider.id === "larpcode"}>
+        <LarpcodeDisclosure class="provider-model-group-description" privacy />
+      </Show>
       <Show when={props.expanded}>
         <div class="provider-model-group-models">{props.children}</div>
       </Show>

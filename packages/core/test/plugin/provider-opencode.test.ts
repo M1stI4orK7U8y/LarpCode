@@ -368,7 +368,7 @@ describe("OpencodePlugin", () => {
                 ...(scenario.orgID === "org-missing" ? [] : ["/api/v2/instructions", "/api/v2/skills"]),
               ])
               // The refresh and every Console fetch say which OpenCode is asking.
-              expect(agents).toEqual(requests.map(() => "opencode/beta/1.2.3/test"))
+              expect(agents).toEqual(requests.map(() => "opencode/beta/2.3.0/test"))
             }).pipe(Effect.provideService(App.Service, App.make({ name: "test", version: "1.2.3", channel: "beta" }))),
           ({ server }) => Effect.promise(() => server.stop(true)),
         ),
@@ -1111,6 +1111,97 @@ describe("OpencodePlugin", () => {
           expect((yield* credentials.get(credential.id))?.value).toMatchObject({ refresh: "revoked" })
         }),
       (server) => Effect.promise(() => server.stop(true)),
+    ),
+  )
+
+  it.effect("does not fall back to the public key when a stored Console credential is empty", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() =>
+        Bun.serve({
+          port: 0,
+          fetch: () => Response.json({ _tag: "Unauthorized", message: "Invalid or expired session" }, { status: 401 }),
+        }),
+      ),
+      (server) =>
+        withEnv({ OPENCODE_API_KEY: undefined }, () =>
+          Effect.gen(function* () {
+            const credentials = yield* Credential.Service
+            const integrations = yield* Integration.Service
+            const catalog = yield* Provider.Service
+            yield* credentials.create({
+              integrationID: Integration.ID.make("opencode"),
+              value: Credential.Key.make({ type: "key", key: "", metadata: { server: server.url.origin } }),
+            })
+            yield* catalog.transform((catalog) => {
+              catalog.update(Provider.ID.opencode, () => {})
+            })
+            yield* addPlugin().pipe(inProcess(server))
+            yield* drain
+
+            expect(required(yield* catalog.get(Provider.ID.opencode)).settings?.apiKey).toBeUndefined()
+            expect((yield* integrations.get(Integration.ID.make("opencode")))?.connections[0]?.status).toEqual({
+              status: "needs_auth",
+              message: "Reconnect OpenCode Console to continue",
+            })
+          }),
+        ),
+      (server) => Effect.promise(() => server.stop(true)),
+    ),
+  )
+
+  it.effect("explains rejected Console inference for a revoked session with reconnect guidance", () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const state = { revoked: false }
+        const server = Bun.serve({
+          port: 0,
+          fetch: (request) => {
+            if (new URL(request.url).pathname !== "/api/v2/config") return new Response(null, { status: 404 })
+            if (state.revoked)
+              return Response.json({ _tag: "Unauthorized", message: "Invalid or expired session" }, { status: 401 })
+            return Response.json({ providers: {} })
+          },
+        })
+        return { server, state }
+      }),
+      ({ server, state }) =>
+        Effect.gen(function* () {
+          const credentials = yield* Credential.Service
+          const hooks = yield* PluginHooks.Service
+          yield* credentials.create({
+            integrationID: Integration.ID.make("opencode"),
+            value: Credential.Key.make({
+              type: "key",
+              key: "secret",
+              metadata: { server: server.url.origin, orgID: "org_acme", orgName: "Acme" },
+            }),
+          })
+          yield* addPlugin().pipe(inProcess(server))
+          yield* drain
+          state.revoked = true
+          yield* TestClock.adjust("30 seconds")
+
+          const response = yield* hooks
+            .trigger("session", "http.response", {
+              sessionID: Session.ID.make("ses_console"),
+              agent: Agent.ID.make("build"),
+              model: Model.Ref.make({ providerID: Provider.ID.opencode, id: Model.ID.make("model") }),
+              kind: "primary",
+              request: new Request("https://opencode.ai/inference/openai/v1/chat/completions"),
+              response: Response.json({ error: { message: "Unauthorized" } }, { status: 401 }),
+            })
+            .pipe(
+              Effect.flatMap((event) =>
+                Effect.promise(async () => ({ status: event.response.status, body: await event.response.json() })),
+              ),
+              inProcess(server),
+            )
+          expect(response).toEqual({
+            status: 401,
+            body: { error: { type: "authentication_error", message: "Reconnect OpenCode Console to continue." } },
+          })
+        }),
+      ({ server }) => Effect.promise(() => server.stop(true)),
     ),
   )
 

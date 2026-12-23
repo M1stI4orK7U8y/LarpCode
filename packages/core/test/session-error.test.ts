@@ -17,6 +17,7 @@ import {
 } from "@opencode/ai/effect"
 import { RequestExecutor } from "@opencode/ai/route"
 import { Permission } from "@opencode/core/permission"
+import { Integration } from "@opencode/core/integration"
 import { ID } from "@opencode/core/model"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { Provider } from "@opencode/core/provider"
@@ -86,7 +87,7 @@ describe("toSessionError", () => {
     expect(toSessionError(free)).toEqual({
       type: "provider.free-limit",
       message:
-        "opencode.ai's shared free pool is refusing requests. This is not your local usage. LarpCode falls back automatically when enabled; retry or switch models.",
+        "opencode.ai's shared free pool is refusing requests. This is not your local usage. Retry or switch models.",
       status: 429,
       response: { body: JSON.stringify(freeBody) },
       retryAfterMs: 3_600_000,
@@ -134,6 +135,16 @@ describe("toSessionError", () => {
     )
     expect(SessionRunnerRetry.isRetryable(other)).toBe(true)
     expect(toSessionError(other)).toMatchObject({ type: "provider.rate-limit", retryAfterMs: 10_000 })
+  })
+
+  test("maps Console authorization failures to provider auth with the Console guidance", () => {
+    const authorization = new Integration.AuthorizationError({
+      cause: new Error("Reconnect OpenCode Console to continue."),
+    })
+    expect(toSessionError(authorization)).toEqual({
+      type: "provider.auth",
+      message: "Reconnect OpenCode Console to continue.",
+    })
   })
 
   test("tells a budget on the requested model from one pausing all model use", () => {

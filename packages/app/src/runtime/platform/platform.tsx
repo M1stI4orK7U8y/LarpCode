@@ -25,6 +25,49 @@ type PlatformName = "web" | "desktop"
 
 type DesktopOS = "macos" | "windows" | "linux"
 
+/** One session saved by an installed OpenCode, as listed by the desktop main process. */
+export type OpenCodeImportSession = {
+  readonly database: string
+  readonly id: string
+  readonly title: string
+  readonly directory: string
+  readonly timeCreated: number
+  readonly timeUpdated: number
+  readonly messageCount: number
+  readonly preview?: string | undefined
+}
+
+export type OpenCodeImportList = {
+  readonly databases: readonly string[]
+  readonly sessions: readonly OpenCodeImportSession[]
+  readonly legacySessions: number
+  readonly errors: readonly string[]
+}
+
+export type OpenCodeImportPrepareInput = {
+  readonly database: string
+  readonly sessionID: string
+  readonly directory: string
+}
+
+export type OpenCodeImportPrepared = {
+  readonly token: string
+  readonly info: unknown
+  readonly title: string
+  readonly total: number
+}
+
+export type OpenCodeImportPageInput = {
+  readonly token: string
+  readonly offset: number
+  readonly limit?: number | undefined
+}
+
+export type OpenCodeImportPage = {
+  readonly messages: readonly unknown[]
+  readonly next?: number | undefined
+}
+
 export type FatalRendererErrorLog = {
   error: string
   url: string
@@ -32,6 +75,37 @@ export type FatalRendererErrorLog = {
   platform: PlatformName
   os?: DesktopOS
 }
+
+export type EgressProxyWaitingReason =
+  | "server-starting"
+  | "server-rotating"
+  | "server-failed"
+  | "sidecar-down"
+  | "applying"
+
+export type EgressProxyState =
+  | { readonly status: "no-proxy" }
+  | {
+      readonly status: "waiting"
+      readonly reason: EgressProxyWaitingReason
+      readonly step?: string
+      readonly error?: string
+      readonly exitIp?: string
+    }
+  | {
+      readonly status: "applied"
+      readonly host: string
+      readonly port: number
+      readonly exitIp?: string
+      readonly phase?: "ready" | "active"
+    }
+  | {
+      readonly status: "failed"
+      readonly code: "apply-failed" | "descriptor-failed" | "sidecar-down"
+      readonly error?: string
+      readonly step?: string
+      readonly exitIp?: string
+    }
 
 type PlatformBase = {
   requestMicrophone?(): Promise<boolean>
@@ -132,11 +206,36 @@ type PlatformBase = {
   /** Force focus styles on interactive elements through desktop devtools (desktop only) */
   setForceFocus?(enabled: boolean): Promise<void>
 
+  /** Read sessions saved by an installed OpenCode through the desktop main process (desktop only). */
+  opencodeImport?: {
+    list(): Promise<OpenCodeImportList>
+    prepare(input: OpenCodeImportPrepareInput): Promise<OpenCodeImportPrepared>
+    page(input: OpenCodeImportPageInput): Promise<OpenCodeImportPage>
+    release(token: string): Promise<void>
+  }
+
   /** Record a fatal renderer error in platform logs (desktop only) */
   recordFatalRendererError?(error: FatalRendererErrorLog): Promise<void>
 
   /** GUI plugin bridge to the main-process plugin host (desktop only). */
   plugins?: Bridge
+
+  /** Desktop main's app-session WARP proxy lifecycle; never carries credentials. */
+  egressProxy?: {
+    get(): Promise<EgressProxyState>
+    onChange(callback: (state: EgressProxyState) => void): () => void
+    retry(): Promise<void>
+  }
+
+  /** Desktop update, website and version bridge. Absent in the web build. */
+  larpcode?: {
+    updateStatus(): Promise<{ ready: boolean; version?: string }>
+    installUpdate(): Promise<{ ok: boolean; message?: string }>
+    confirmUpdate(info: { version: string }): Promise<{ ok: boolean }>
+    onUpdateReady(callback: (info: { version: string }) => void): () => void
+    openWebsite(): Promise<{ ok: boolean }>
+    appVersion(): Promise<string>
+  }
 }
 
 export type Platform = PlatformBase &

@@ -1,4 +1,5 @@
-import { copyFile, readdir, stat } from "node:fs/promises"
+import { readFileSync } from "node:fs"
+import { readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -6,6 +7,7 @@ import { Arch, type Configuration } from "electron-builder"
 import { NativeArch } from "../../script/native-arch"
 import { DESKTOP_NATIVE_ENGLISH } from "@opencode/app/i18n/desktop-native"
 import { CLI_BINARIES, getCurrentCli, nodePtyPackage } from "./script/utils"
+import { bundledDepsFilter, bundledDepsTarget, macBundledBinaries, prepareBundledDeps } from "./script/bundled-deps"
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
 
@@ -41,6 +43,23 @@ function resolveChannel() {
   return "dev"
 }
 
+// The build/pack scripts set OPENCODE_VERSION from Script.version. Read the
+// repo-root VERSION when electron-builder is invoked directly so packaged
+// metadata never falls back to the workspace package version. Preview build
+// numbers are artifact metadata only and never become the packaged version.
+function resolveVersion(): string | undefined {
+  const env = process.env.OPENCODE_VERSION?.trim()
+  if (env && !env.startsWith("0.0.0-")) return env
+
+  try {
+    const value = readFileSync(path.join(packageDir, "../../VERSION"), "utf8").trim()
+
+    return /^\d+\.\d+\.\d+$/.test(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
 const APP_IDS = {
   dev: "ai.larpcode.desktop.dev",
   beta: "ai.larpcode.desktop.beta",
@@ -62,6 +81,8 @@ function linuxExecutableName(appId: string): string {
 
 const getBase = (appId: string): Configuration => {
   const target = getCurrentCli()
+  const depsTarget = bundledDepsTarget(target)
+  const macBinaries = macBundledBinaries(path.join(packageDir, "../../installer/deps"), depsTarget)
   const desktopName = `${appId}.desktop`
 
   return {
@@ -75,10 +96,12 @@ const getBase = (appId: string): Configuration => {
     // "ai.larpcode.desktop.desktop".
     // https://developer.gnome.org/documentation/guidelines/maintainer/integrating.html
     // https://www.electron.build/docs/linux/
-    // Release builds take their version from OPENCODE_VERSION instead of rewriting package.json.
-    extraMetadata: process.env.OPENCODE_VERSION
-      ? { desktopName, version: process.env.OPENCODE_VERSION }
-      : { desktopName },
+    // Release builds take their version from OPENCODE_VERSION / VERSION instead of rewriting package.json.
+    extraMetadata: (() => {
+      const version = resolveVersion()
+
+      return version ? { desktopName, version } : { desktopName }
+    })(),
     files: [
       "out/**/*",
       "resources/**/*",
@@ -108,6 +131,21 @@ const getBase = (appId: string): Configuration => {
         to: "",
         filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"],
       },
+      // Bundle the same target-specific installer deps the Windows installer
+      // places next to the executable (wireproxy/wgcf, Tor, and
+      // curl-impersonate). Stage them with
+      // `bun run script/fetch-installer-deps.ts --target=<target>`; if absent,
+      // runtime auto-install covers the missing pinned binaries. Windows arm64
+      // has no wireproxy release and also relies on runtime auto-install.
+      ...(depsTarget
+        ? [
+            {
+              from: "../../installer/deps",
+              to: "deps",
+              filter: bundledDepsFilter(),
+            },
+          ]
+        : []),
     ],
     afterPack: async (context) => {
       const arch = Arch[context.arch]
@@ -127,10 +165,7 @@ const getBase = (appId: string): Configuration => {
 
       if ((await stat(version)).size === 0) throw new Error(`Bundled CLI version must be a non-empty file: ${version}`)
 
-      // With an Icon Composer mac.icon, electron-builder bundles the ICNS that actool generates as the pre-macOS 26
-      // fallback. That one tops out at 256px and draws a light ring around the squircle, so ship ours instead.
-      if (context.electronPlatformName === "darwin")
-        await copyFile(path.join(packageDir, "resources/icons/icon.icns"), path.join(resources, "icon.icns"))
+      await prepareBundledDeps(resources, depsTarget)
 
       if (context.electronPlatformName !== "win32") return
 
@@ -160,6 +195,10 @@ const getBase = (appId: string): Configuration => {
     mac: {
       category: "public.app-category.developer-tools",
       icon: `resources/icons/icon.icns`,
+      // electron-builder signs every binary it discovers in the bundle. When
+      // the macOS helpers were staged, list them explicitly so they are always
+      // signed before notarization (enabled by the APPLE_* environment).
+      binaries: macBinaries,
       extendInfo: {
         NSMicrophoneUsageDescription: DESKTOP_NATIVE_ENGLISH["desktop.microphoneUsage"],
         // The CLI server and its terminals run as children of the app, so macOS asks for their access to
@@ -258,11 +297,6 @@ export function getConfig() {
         appId,
         productName: "LarpCode",
         protocols: { name: "LarpCode", schemes: ["opencode"] },
-        // An Icon Composer package compiles to Assets.car, which macOS 26 and later draw the app icon from
-        // (Dock, Finder, system dialogs and the system icon styles). Older macOS keeps using the ICNS.
-        mac: { ...base.mac, icon: "resources/icons/icon.icon" },
-        // The DMG volume icon would otherwise use the same actool-generated ICNS.
-        dmg: { icon: "resources/icons/icon.icns" },
         publish: {
           provider: "generic",
           url: "https://github.com/Tazmyan/LarpCode/releases/latest/download/",

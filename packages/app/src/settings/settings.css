@@ -411,6 +411,80 @@
   text-decoration: underline;
 }
 
+.settings-about-larpcode {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 0;
+  border-radius: var(--kit-radius-md, 12px);
+  background: var(--v2-background-bg-layer-01);
+  box-shadow: inset 0 0 0 0.5px var(--v2-border-border-muted);
+  text-align: start;
+}
+
+.settings-about-larpcode-title {
+  margin: 0;
+  color: var(--v2-text-text-base);
+  font-size: 15px;
+  font-weight: 540;
+  line-height: var(--line-height-base);
+}
+
+.settings-about-larpcode-rows {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+}
+
+.settings-about-larpcode-row {
+  display: grid;
+  grid-template-columns: minmax(96px, 0.35fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-top: 0.5px solid var(--v2-border-border-muted);
+}
+
+.settings-about-larpcode-row:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.settings-about-larpcode-row:last-child {
+  padding-bottom: 0;
+}
+
+.settings-about-larpcode-row dt {
+  color: var(--v2-text-text-muted);
+  font-size: 12px;
+  line-height: var(--line-height-compact);
+}
+
+.settings-about-larpcode-row dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--v2-text-text-base);
+  font-size: 13px;
+  line-height: var(--line-height-compact);
+}
+
+.settings-about-console {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+@media (max-width: 639px) {
+  .settings-about-larpcode-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
 .settings-notices-scroll {
   min-height: 0;
   flex: 1;
@@ -2411,4 +2485,28 @@
   > [data-slot="tabs-v2-list"]
   [data-slot="tabs-v2-trigger"] {
   padding-inline: 8px;
+}
+
+.settings-models-group-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-models-group-description {
+  padding-inline-start: 26px;
+  font-size: 12px;
+  font-weight: 440;
+  line-height: 18px;
+  color: var(--v2-text-text-muted);
+}
+
+.provider-model-group-description {
+  display: block;
+  padding-inline-start: 24px;
+  padding-bottom: 8px;
+  font-size: 12px;
+  font-weight: 440;
+  line-height: 18px;
+  color: var(--v2-text-text-muted);
 }

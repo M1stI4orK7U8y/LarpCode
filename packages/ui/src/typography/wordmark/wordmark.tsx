@@ -1,25 +1,17 @@
-import { createUniqueId, type ComponentProps } from "solid-js"
+import { createUniqueId, For, type ComponentProps } from "solid-js"
+import { LETTERS } from "./letters"
 
 // LarpCode splash + hero wordmark.
 //
-// Nine letters — o l l i E c o d e — on the same 234×42 viewBox the small
-// Logo uses (overlay/packages/ui/src/components/logo.tsx). Downstream the
-// splash renders this with `w-4/5` + `h-auto`, so the aspect ratio of the
-// viewBox is all that matters — the browser scales it to whatever pixel size
-// the layout allocates. The parent used to pass a 720×129 opencode glyph set
-// here; swapping that for the LarpCode geometry replaces the loading-screen
-// wordmark without touching the splash layout code.
+// Eight letters - L A R P C O D E - on the shared 234x42 viewBox with the
+// small Logo (./packages/ui/src/components/logo.tsx). Downstream the splash
+// renders this with `w-4/5` + `h-auto`, so the aspect ratio of the viewBox is
+// all that matters - the browser scales it to whatever pixel size the layout
+// allocates.
 //
-// Letter grid (6px pixel grid, variable widths with 6px gaps):
-//   o   x=3..27    cx=15    width 24   "user" side (--icon-base)
-//   l   x=33..45   cx=39    width 12
-//   l   x=51..63   cx=57    width 12
-//   i   x=69..81   cx=75    width 12
-//   E   x=87..111  cx=99    width 24
-//   c   x=117..141 cx=129   width 24   "code" side  (--icon-strong-base)
-//   o   x=147..171 cx=159   width 24
-//   d   x=177..201 cx=189   width 24
-//   e   x=207..231 cx=219   width 24
+// Glyph geometry lives in `letters.ts`: 24px letters on a 3px pixel grid at
+// x = 0, 30, 60, 90, 120, 150, 180, 210 (centres 12, 42, 72, 102, 132, 162,
+// 192, 222). LARP use --icon-base, CODE uses --icon-strong-base.
 export function Wordmark(
   props: Pick<ComponentProps<"svg">, "class"> & { fade?: boolean; muted?: boolean; outline?: boolean },
 ) {
@@ -43,24 +35,15 @@ export function Wordmark(
             stroke={props.outline ? "currentColor" : undefined}
             stroke-width={props.outline ? 1 : undefined}
           >
-            {/* o — "user" side */}
-            <path pathLength={props.outline ? 1 : undefined} d="M21 12H9V30H21V12ZM27 36H3V6H27V36Z" />
-            {/* l */}
-            <path pathLength={props.outline ? 1 : undefined} d="M33 6H39V30H45V36H33V6Z" />
-            {/* l */}
-            <path pathLength={props.outline ? 1 : undefined} d="M51 6H57V30H63V36H51V6Z" />
-            {/* i */}
-            <path pathLength={props.outline ? 1 : undefined} d="M72 6H78V12H72V6ZM72 15H78V36H72V15Z" />
-            {/* E (uppercase, mid-brand accent) */}
-            <path pathLength={props.outline ? 1 : undefined} d="M111 24H93V30H111V36H87V6H111V24ZM93 18H105V12H93V18Z" />
-            {/* c — "code" side */}
-            <path pathLength={props.outline ? 1 : undefined} d="M141 12H123V30H141V36H117V6H141V12Z" />
-            {/* o */}
-            <path pathLength={props.outline ? 1 : undefined} d="M165 12H153V30H165V12ZM171 36H147V6H171V36Z" />
-            {/* d */}
-            <path pathLength={props.outline ? 1 : undefined} d="M195 12H183V30H195V12ZM201 36H177V6H195V0H201V36Z" />
-            {/* e */}
-            <path pathLength={props.outline ? 1 : undefined} d="M213 12V18H225V12H213ZM231 24H213V30H231V36H207V6H231V24Z" />
+            <For each={LETTERS}>
+              {(letter) => (
+                <path
+                  data-letter={letter.letter}
+                  pathLength={props.outline ? 1 : undefined}
+                  d={letter.stem}
+                />
+              )}
+            </For>
           </g>
         </g>
       </g>

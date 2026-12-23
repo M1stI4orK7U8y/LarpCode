@@ -6,126 +6,228 @@ export type ThemeKit = {
   bg: string
   accent: string
 }
-// Stable IDs retain existing preferences. Themes never install screen overlays.
+
+// Six curated kits. IDs are stable; legacy palette preferences are mapped
+// through LEGACY_THEME_MAP so an existing localStorage value keeps working.
 export const KITS: readonly ThemeKit[] = [
-  { id: "aurora", label: "Aurora", family: "dark", tagline: "Quiet violet", bg: "#10101c", accent: "#b6a4ff" },
-  { id: "graphite", label: "Graphite", family: "dark", tagline: "Made for focus", bg: "#141517", accent: "#d4d6dc" },
-  { id: "ink", label: "Ink", family: "dark", tagline: "True black", bg: "#000000", accent: "#ffffff" },
   {
-    id: "lagoon",
-    label: "Lagoon",
+    id: "graphite",
+    label: "Graphite",
     family: "dark",
-    tagline: "Deep water, clear mind",
-    bg: "#08191c",
-    accent: "#69dfcf",
+    tagline: "Neutral, made for focus",
+    bg: "oklch(0.18 0.005 260)",
+    accent: "oklch(0.78 0.03 250)",
   },
-  { id: "ember", label: "Ember", family: "dark", tagline: "A little warmth", bg: "#1b1310", accent: "#ffb182" },
-  { id: "neon", label: "Neon", family: "dark", tagline: "After hours", bg: "#170e1e", accent: "#f6a2e1" },
-  { id: "frost", label: "Frost", family: "dark", tagline: "Cool blue clarity", bg: "#101a28", accent: "#91d8fa" },
-  { id: "obsidian", label: "Obsidian", family: "dark", tagline: "Soft charcoal", bg: "#101112", accent: "#ece5db" },
-  { id: "phosphor", label: "Phosphor", family: "dark", tagline: "Terminal heritage", bg: "#0b160f", accent: "#91e9a3" },
-  { id: "prism", label: "Prism", family: "dark", tagline: "Periwinkle precision", bg: "#141522", accent: "#acbaff" },
-  { id: "vapor", label: "Vapor", family: "dark", tagline: "Peach at midnight", bg: "#201329", accent: "#ffb8a0" },
-  { id: "midnight", label: "Midnight", family: "dark", tagline: "The late shift", bg: "#0c1525", accent: "#8fb8ff" },
-  { id: "forest", label: "Forest", family: "dark", tagline: "Grounded greens", bg: "#111b16", accent: "#b0d998" },
+  {
+    id: "slate",
+    label: "Slate",
+    family: "dark",
+    tagline: "Cool blue-grey",
+    bg: "oklch(0.19 0.02 250)",
+    accent: "oklch(0.75 0.12 240)",
+  },
   {
     id: "espresso",
     label: "Espresso",
     family: "dark",
-    tagline: "Warm, rich, restrained",
-    bg: "#211914",
-    accent: "#dfbb8b",
+    tagline: "Warm and restrained",
+    bg: "oklch(0.19 0.015 60)",
+    accent: "oklch(0.78 0.09 65)",
   },
-  { id: "oxblood", label: "Oxblood", family: "dark", tagline: "Burgundy and rose", bg: "#221318", accent: "#f0a7b8" },
-  { id: "slate", label: "Slate", family: "dark", tagline: "Blue-grey balance", bg: "#182026", accent: "#a5d2dd" },
-  { id: "paper", label: "Paper", family: "light", tagline: "A clean page", bg: "#fafafa", accent: "#34343d" },
+  {
+    id: "paper",
+    label: "Paper",
+    family: "light",
+    tagline: "A clean page",
+    bg: "oklch(0.975 0.005 90)",
+    accent: "oklch(0.32 0.01 260)",
+  },
   {
     id: "porcelain",
     label: "Porcelain",
     family: "light",
     tagline: "Warm minimalism",
-    bg: "#f9f7f2",
-    accent: "#645145",
+    bg: "oklch(0.98 0.008 80)",
+    accent: "oklch(0.52 0.12 35)",
   },
-  { id: "sakura", label: "Sakura", family: "light", tagline: "Soft blossom", bg: "#fff5f8", accent: "#9c2955" },
-  { id: "linen", label: "Linen", family: "light", tagline: "An editorial workspace", bg: "#f7f3e9", accent: "#70531c" },
-  { id: "cloud", label: "Cloud", family: "light", tagline: "Daylight blue", bg: "#f3f7fe", accent: "#285cad" },
-  { id: "mint", label: "Mint", family: "light", tagline: "Fresh perspective", bg: "#f0f9f4", accent: "#246345" },
-  { id: "lavender", label: "Lavender", family: "light", tagline: "Gentle, not grey", bg: "#f7f3ff", accent: "#6644a0" },
-  { id: "sand", label: "Sand", family: "light", tagline: "Sunlit terracotta", bg: "#fff5ec", accent: "#994321" },
   {
-    id: "clear",
-    label: "Clear",
-    family: "dark",
-    tagline: "Transparent glass",
-    bg: "#0b1026",
-    accent: "#7dd3fc",
+    id: "mist",
+    label: "Mist",
+    family: "light",
+    tagline: "Daylight blue",
+    bg: "oklch(0.975 0.008 240)",
+    accent: "oklch(0.5 0.1 245)",
   },
 ]
-export const DEFAULT_THEME = "aurora"
+
+export const DEFAULT_THEME = "graphite"
+
+/** Hex window background for the resolved kit; Electron only accepts hex/rgb/hsl, not OKLCH. */
+export function desktopBackground(id: string | null | undefined, family: "dark" | "light" = "dark"): string {
+  const resolved = id?.replace(/^larpcode-/, "")
+  const kit =
+    resolved && (KITS.some((item) => item.id === resolved) || LEGACY_THEME_MAP[resolved])
+      ? themeKit(resolved)
+      : defaultKitForFamily(family)
+  return KIT_SEEDS[kit.id]!.bg
+}
+
 export const STORAGE_KEY = "larpcode:theme"
+
+export const SCHEME_KEY = "larpcode:scheme"
+
+export type SchemePreference = "system" | "light" | "dark"
+
+export function readSchemePreference(): SchemePreference {
+  if (typeof window === "undefined") return "system"
+  try {
+    const value = window.localStorage.getItem(SCHEME_KEY)
+    return value === "light" || value === "dark" || value === "system" ? value : "system"
+  } catch {
+    return "system"
+  }
+}
+
+export function saveSchemePreference(value: SchemePreference) {
+  try {
+    window.localStorage.setItem(SCHEME_KEY, value)
+  } catch {
+    /* Storage is optional. */
+  }
+}
+
+export function systemFamily(): "dark" | "light" {
+  if (typeof window === "undefined" || !window.matchMedia) return "dark"
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"
+}
+
+export function resolveFamily(preference: SchemePreference): "dark" | "light" {
+  return preference === "system" ? systemFamily() : preference
+}
+
+export function defaultKitForFamily(family: "dark" | "light"): ThemeKit {
+  return KITS.find((kit) => kit.family === family) ?? KITS[0]!
+}
+
+/**
+ * Hex seeds for the vendor theme resolver, which derives its legacy ramps in
+ * hex. The curated OKLCH values live in `palette` and replace the v2 surfaces
+ * through overrides; these are only the starting points.
+ */
+export const KIT_SEEDS: Readonly<
+  Record<
+    string,
+    { bg: `#${string}`; accent: `#${string}`; text: `#${string}`; success: `#${string}`; warning: `#${string}`; error: `#${string}` }
+  >
+> = {
+  graphite: {
+    bg: "#101214",
+    accent: "#a9b9ca",
+    text: "#eceff2",
+    success: "#73c385",
+    warning: "#e1b75c",
+    error: "#f97770",
+  },
+  slate: {
+    bg: "#0d151c",
+    accent: "#5fb8f2",
+    text: "#eceff2",
+    success: "#73c385",
+    warning: "#e1b75c",
+    error: "#f97770",
+  },
+  espresso: {
+    bg: "#19120d",
+    accent: "#e0ac79",
+    text: "#eceff2",
+    success: "#73c385",
+    warning: "#e1b75c",
+    error: "#f97770",
+  },
+  paper: {
+    bg: "#f8f7f3",
+    accent: "#303338",
+    text: "#181b1f",
+    success: "#15632f",
+    warning: "#7d540a",
+    error: "#a92227",
+  },
+  porcelain: {
+    bg: "#fbf8f3",
+    accent: "#a24b36",
+    text: "#181b1f",
+    success: "#15632f",
+    warning: "#7d540a",
+    error: "#a92227",
+  },
+  mist: {
+    bg: "#f2f8fc",
+    accent: "#296898",
+    text: "#181b1f",
+    success: "#15632f",
+    warning: "#7d540a",
+    error: "#a92227",
+  },
+}
+
+export const LEGACY_THEME_MAP: Readonly<Record<string, string>> = {
+  aurora: "slate",
+  neon: "slate",
+  prism: "slate",
+  vapor: "slate",
+  midnight: "slate",
+  frost: "slate",
+  ink: "graphite",
+  obsidian: "graphite",
+  phosphor: "graphite",
+  forest: "graphite",
+  clear: "graphite",
+  ember: "espresso",
+  oxblood: "espresso",
+  linen: "paper",
+  sakura: "porcelain",
+  lavender: "porcelain",
+  sand: "porcelain",
+  cloud: "mist",
+  mint: "mist",
+  lagoon: "mist",
+}
+
+/** Resolve a stored theme ID, including a legacy palette ID, to one of the six kits. */
 export function themeKit(id: string | null | undefined) {
-  return KITS.find((kit) => kit.id === id) ?? KITS[0]!
+  const resolved = id && KITS.some((kit) => kit.id === id) ? id : id ? LEGACY_THEME_MAP[id] : undefined
+  return KITS.find((kit) => kit.id === resolved) ?? KITS[0]!
 }
-function mix(a: string, b: string, amount: number) {
-  return `#${[1, 3, 5]
-    .map((offset) =>
-      Math.round(
-        parseInt(a.slice(offset, offset + 2), 16) * (1 - amount) + parseInt(b.slice(offset, offset + 2), 16) * amount,
-      )
-        .toString(16)
-        .padStart(2, "0"),
-    )
-    .join("")}`
+
+function mix(base: string, color: string, amount: number) {
+  return `color-mix(in oklch, ${base} ${100 - amount}%, ${color} ${amount}%)`
 }
+
 export function palette(kit: ThemeKit): Record<string, string> {
   const light = kit.family === "light"
-  if (kit.id === "clear") {
-    // Glass kit: only panel backgrounds carry alpha; text stays solid. The
-    // `transparent` base lets the wallpaper layer behind <body> show through,
-    // and the matching block in larpcode-brand.css paints the glass.
-    return {
-      "bg-seed": "#0c1220",
-      "bg-base": "transparent",
-      "bg-subtle": "rgba(12,18,32,0.10)",
-      "bg-layer-01": "rgba(12,18,32,0.18)",
-      "bg-layer-02": "rgba(12,18,32,0.26)",
-      "bg-layer-03": "rgba(12,18,32,0.36)",
-      accent: "#f4f4f5",
-      "accent-hover": "#ffffff",
-      "on-accent": "#07121b",
-      "text-base": "#f0f6ff",
-      "text-muted": "#b6c4e0",
-      "text-faint": "#7d8db0",
-      "border-base": "rgba(255,255,255,0.14)",
-      "border-strong": "rgba(255,255,255,0.30)",
-      danger: "#fb7185",
-      warn: "#fcd34d",
-      success: "#6ee7b7",
-      "radius-sm": "10px",
-      "radius-md": "18px",
-    }
-  }
-  const text = light ? "#242530" : "#f1f2f6"
-  const toward = light ? "#242530" : "#ffffff"
+  const base = kit.bg
+  const toward = light ? "oklch(0.2 0.01 260)" : "oklch(0.98 0.005 260)"
+  const text = light ? "oklch(0.22 0.01 260)" : "oklch(0.95 0.005 260)"
+  const onAccent = light ? "oklch(0.98 0.005 260)" : "oklch(0.16 0.01 260)"
   return {
-    "bg-base": kit.bg,
-    "bg-subtle": mix(kit.bg, toward, 0.025),
-    "bg-layer-01": mix(kit.bg, toward, 0.045),
-    "bg-layer-02": mix(kit.bg, toward, 0.075),
-    "bg-layer-03": mix(kit.bg, toward, 0.11),
+    "bg-base": base,
+    "bg-subtle": mix(base, toward, 4),
+    "bg-layer-01": mix(base, toward, 7),
+    "bg-layer-02": mix(base, toward, 11),
+    "bg-layer-03": mix(base, toward, 15),
     accent: kit.accent,
-    "accent-hover": mix(kit.accent, light ? "#000000" : "#ffffff", 0.12),
-    "on-accent": light ? "#ffffff" : "#111218",
+    "accent-hover": mix(kit.accent, light ? "oklch(0.1 0 0)" : "oklch(1 0 0)", 12),
+    "on-accent": onAccent,
     "text-base": text,
-    "text-muted": mix(kit.bg, text, 0.76),
-    "text-faint": mix(kit.bg, text, light ? 0.72 : 0.68),
-    "border-base": mix(kit.bg, toward, 0.15),
-    "border-strong": mix(kit.bg, toward, 0.3),
-    danger: light ? "#ad2943" : "#ff9bac",
-    warn: light ? "#75520b" : "#f1cc83",
-    success: light ? "#22683d" : "#9bddb1",
-    "radius-sm": "7px",
+    "text-muted": mix(text, base, 28),
+    "text-faint": mix(text, base, light ? 34 : 36),
+    "border-base": mix(base, toward, 16),
+    "border-strong": mix(base, toward, 34),
+    danger: light ? "oklch(0.48 0.17 25)" : "oklch(0.72 0.16 25)",
+    warn: light ? "oklch(0.48 0.12 75)" : "oklch(0.8 0.12 85)",
+    success: light ? "oklch(0.44 0.11 150)" : "oklch(0.75 0.12 150)",
+    "radius-sm": "8px",
     "radius-md": "12px",
+    "radius-lg": "16px",
   }
 }

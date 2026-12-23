@@ -66,6 +66,14 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch installer dependencies (Tor, curl-impersonate, wireproxy, wgcf)
+        env:
+          TOR_EXPERT_URL: ${{ vars.TOR_EXPERT_URL }}
+          TOR_EXPERT_SHA256: ${{ vars.TOR_EXPERT_SHA256 }}
+          CURL_IMPERSONATE_URL: ${{ vars.CURL_IMPERSONATE_URL }}
+          CURL_IMPERSONATE_SHA256: ${{ vars.CURL_IMPERSONATE_SHA256 }}
+        run: bun run script/fetch-installer-deps.ts --target=linux-${{ matrix.arch }}
+
       - name: Build standalone Linux CLI
         env:
           OPENCODE_VERSION: ${{ env.LARPCODE_VERSION }}
@@ -128,7 +136,7 @@ jobs:
       - name: Fetch Electron runtime
         run: bun run script/fetch-electron.ts
 
-      - name: Fetch Tor and curl-impersonate
+      - name: Fetch installer dependencies (Tor, curl-impersonate, wireproxy, wgcf)
         env:
           TOR_EXPERT_URL: ${{ vars.TOR_EXPERT_URL }}
           TOR_EXPERT_SHA256: ${{ vars.TOR_EXPERT_SHA256 }}
@@ -152,6 +160,21 @@ jobs:
         env:
           OPENCODE_VERSION: ${{ steps.version.outputs.version }}
         run: bun run --cwd packages/desktop build
+
+      - name: Verify CLI versions
+        shell: pwsh
+        run: |
+          $expected = "larpcode v$env:LARPCODE_VERSION"
+          $targets = @(
+            "packages/cli/dist-cli/cli-windows-x64-baseline/bin/opencode.exe",
+            "packages/desktop/resources/opencode-cli.exe"
+          )
+          foreach ($target in $targets) {
+            $reported = (& $target --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $reported -ne $expected) {
+              throw "$target reported '$reported', expected '$expected'"
+            }
+          }
 
       - name: Build installer
         shell: pwsh

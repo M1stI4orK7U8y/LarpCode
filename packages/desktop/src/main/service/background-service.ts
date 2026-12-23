@@ -1,4 +1,5 @@
 import { app } from "electron"
+import { basename, join, resolve } from "node:path"
 import { createServer } from "node:net"
 import type { Endpoint } from "@opencode/client/service"
 import { Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect"
@@ -7,15 +8,20 @@ import { CHANNEL } from "../constants"
 import { emitIpcEvent } from "../ipc-events"
 import { getMainWindows } from "../windows"
 import { BackgroundServiceMachine } from "./background-service-machine"
+import { bundledDepsEnv } from "./bundled-deps-env"
 import { cleanStages } from "./cli-stages"
-import { keptStages, serviceVersion, shouldRetryEnsure } from "./cli-version"
+import { keptStages, sameExecutable, serviceVersion, shouldRetryEnsure } from "./cli-version"
 import { DesktopCli } from "./desktop-cli"
 import { SidecarCredentials } from "./sidecar-credentials"
 import { takeSidecarProbe } from "./sidecar-probe"
 
 export * as BackgroundService from "./background-service"
 
-const RegisteredService = Schema.Struct({ version: Schema.optional(Schema.String), url: Schema.String })
+const RegisteredService = Schema.Struct({
+  version: Schema.optional(Schema.String),
+  url: Schema.String,
+  executable: Schema.optional(Schema.String),
+})
 
 const PREFERRED_SERVICE_PORT = 0x0c0d
 
@@ -30,6 +36,23 @@ function canBind(port: number): Promise<boolean> {
 async function chooseServicePort(): Promise<number | undefined> {
   if (await canBind(PREFERRED_SERVICE_PORT)) return PREFERRED_SERVICE_PORT
   return undefined
+}
+
+// Where the bundled network helpers live in each distribution layout:
+// electron-builder extraResources under resources/deps, the Windows installer
+// next to desktop-pkg (app.getAppPath()/..), and the dev repo checkout.
+function bundledDependencyRoots(): string[] {
+  const roots: string[] = []
+  if (typeof process.resourcesPath === "string" && process.resourcesPath) {
+    roots.push(join(process.resourcesPath, "deps"))
+  }
+  const appPath = app.getAppPath()
+  roots.push(
+    join(appPath, "resources", "deps"),
+    join(appPath, "..", "deps"),
+    resolve(appPath, "..", "..", "installer", "deps"),
+  )
+  return roots
 }
 
 export interface Interface {
@@ -73,8 +96,14 @@ const probe = Effect.fn("BackgroundService.probe")(function* () {
 const ensure = Effect.fn("BackgroundService.ensure")(function* (mode: BackgroundServiceMachine.ConnectMode) {
   const runFork = Effect.runForkWith(yield* Effect.context<FileSystem.FileSystem | Path.Path>())
   const setup = yield* prepare(mode)
-  const environment = setup.stateHome === undefined ? undefined : { XDG_STATE_HOME: setup.stateHome }
+  const depsEnv = bundledDepsEnv(bundledDependencyRoots())
+  const environment =
+    setup.stateHome === undefined && Object.keys(depsEnv).length === 0
+      ? undefined
+      : { ...(setup.stateHome === undefined ? {} : { XDG_STATE_HOME: setup.stateHome }), ...depsEnv }
 
+  const staged = app.isPackaged || setup.isolated
+  const match = staged && setup.cli.binary ? (info: { readonly executable?: string }) => sameExecutable(info.executable, setup.cli.binary) : undefined
   const run = (version = setup.version) =>
     setup.client.Service.ensure({
       file: setup.file,
@@ -84,6 +113,7 @@ const ensure = Effect.fn("BackgroundService.ensure")(function* (mode: Background
       // never writes and times out while a healthy service is already running.
       directory: setup.directory,
       version,
+      match,
       // The CLI chooses its registration path from XDG_STATE_HOME; ensure() only reads `file`.
       // Pass the same state root so the child writes where this process probes.
       env: environment,
@@ -119,9 +149,10 @@ const ensure = Effect.fn("BackgroundService.ensure")(function* (mode: Background
   // once `Service.ensure` settled which server runs, never for a probed one it may still replace.
   if (mode === "initial" && (app.isPackaged || setup.isolated) && setup.cli.binary && ready.runningVersion)
     runFork(
-      cleanStages(setup.cli.binary, { keep: keptStages(setup.cli.version, ready.runningVersion) }).pipe(
-        Effect.catch((error) => Effect.logError("failed to clean staged v2 CLIs", { error })),
-      ),
+      cleanStages(setup.cli.binary, {
+        keep: keptStages(setup.cli.version, ready.runningVersion),
+        keepFiles: ready.runningExecutable ? [basename(ready.runningExecutable)] : [],
+      }).pipe(Effect.catch((error) => Effect.logError("failed to clean staged v2 CLIs", { error }))),
     )
 
   return ready.credentials
@@ -177,7 +208,9 @@ const adopt = Effect.fn("BackgroundService.adopt")(function* (
 
   if (url.hostname === "0.0.0.0") url.hostname = "127.0.0.1"
 
-  const runningVersion = (yield* registration(setup, url.origin))?.version
+  const registered = yield* registration(setup, url.origin)
+  const runningVersion = registered?.version
+  const runningExecutable = registered?.executable
 
   yield* Effect.logInfo("v2 CLI background service ready", {
     version: setup.version,
@@ -189,6 +222,7 @@ const adopt = Effect.fn("BackgroundService.adopt")(function* (
   return {
     credentials: { url: url.origin, password: service.auth.password } satisfies SidecarCredentials.Data,
     runningVersion,
+    runningExecutable,
   }
 })
 

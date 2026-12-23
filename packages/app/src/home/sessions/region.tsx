@@ -23,6 +23,7 @@ export function HomeSessions(props: {
           showProjectName={props.sessions.session.showProjectName()}
           server={server()}
           canCreateSession={props.sessions.session.canCreate()}
+          canImportSession={props.sessions.session.canImport()}
           searchValue={props.search.query.value()}
           searchPlaceholder={props.search.query.placeholder()}
           searchOpen={props.search.query.open()}
@@ -33,6 +34,7 @@ export function HomeSessions(props: {
           titleOpacity={props.scroll.header.titleOpacity}
           isOpenTab={props.sessions.tab.isOpen}
           onCreateSession={props.sessions.session.create}
+          onImportSession={props.sessions.session.import}
           onOpenSession={props.sessions.session.open}
           onArchiveSession={props.sessions.session.archive}
           onRenameSession={props.sessions.session.rename}

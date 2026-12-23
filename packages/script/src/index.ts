@@ -1,6 +1,7 @@
 import { $ } from "bun"
 import semver from "semver"
 import path from "path"
+import { resolveDisplayVersion } from "./version"
 
 const rootPkgPath = path.resolve(import.meta.dir, "../../../package.json")
 const rootPkg = await Bun.file(rootPkgPath).json()
@@ -30,22 +31,19 @@ const CHANNEL = await (async () => {
   if (/^[a-zA-Z0-9]/.test(channel)) return channel
   return `branch-${channel}`
 })()
-const IS_PREVIEW = CHANNEL !== "latest"
+const IS_PREVIEW = CHANNEL !== "latest" && CHANNEL !== "prod"
 
-// The release workflow's plan job owns release versions; builds only read them.
-const VERSION = (() => {
-  if (env.OPENCODE_VERSION) return env.OPENCODE_VERSION
-  if (!IS_PREVIEW) throw new Error("OPENCODE_VERSION is required for latest-channel builds")
-  return `0.0.0-${CHANNEL}-${previewBuildNumber()}`
-})()
-
-function previewBuildNumber() {
-  const runNumber = process.env["GITHUB_RUN_NUMBER"]
-  if (!runNumber) return new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "")
-  const runAttempt = process.env["GITHUB_RUN_ATTEMPT"]
-  if (runAttempt && runAttempt !== "1") return `${runNumber}.${runAttempt}`
-  return runNumber
-}
+// `VERSION` at the repo root is the display version source of truth. Preview
+// build numbers are artifact metadata only and never replace the shown version.
+const rootVersion = await Bun.file(path.resolve(import.meta.dir, "../../../VERSION"))
+  .text()
+  .then((value) => value.trim())
+  .catch(() => "")
+const VERSION = resolveDisplayVersion({
+  envVersion: env.OPENCODE_VERSION,
+  rootVersion,
+  preview: IS_PREVIEW,
+})
 
 const bot = ["actions-user", "opencode", "opencode-agent[bot]"]
 const teamPath = path.resolve(import.meta.dir, "../../../.github/TEAM_MEMBERS")

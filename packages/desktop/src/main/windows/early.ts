@@ -9,7 +9,7 @@ import { devToolsEnabled } from "../service/shield"
 import { windowArguments } from "./bootstrap"
 import { WINDOW_IDS_KEY } from "../storage/keys"
 import { getStore } from "../storage/store"
-import { platformFrame, storedZoomLevel, tone } from "./defaults"
+import { platformFrame, storedBackgroundColor, storedZoomLevel, tone } from "./defaults"
 import {
   initialEarlyWindowState,
   isEarlyWindowClosed,
@@ -126,10 +126,10 @@ export function createEarlyWindow() {
     autoHideMenuBar: true,
     title: "LarpCode",
     icon: path.join(icons, `icon.${process.platform === "win32" ? "ico" : "png"}`),
-    // The first window is adopted by the full window manager. Transparency
-    // must be enabled here at construction; it cannot be added on adoption.
-    transparent: true,
-    backgroundColor: "#00000000",
+    // The first window is adopted by the full window manager and starts on
+    // the opaque stored base, matching windowAppearance().
+    transparent: false,
+    backgroundColor: storedBackgroundColor(),
     ...platformFrame(tone(), zoom),
     webPreferences: {
       preload: path.join(root, "../preload/index.cjs"),

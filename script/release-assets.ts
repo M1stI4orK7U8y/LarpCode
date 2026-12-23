@@ -97,6 +97,10 @@ await require(installer, "installer", 50 * 1024 * 1024)
 await require(cli, "standalone CLI", 20 * 1024 * 1024)
 await require(installScript, "CLI install script", 1024)
 await require(linuxInstallScript, "Linux CLI install script", 1024)
+const desktopManifest = (await Bun.file("installer/app/desktop-pkg/package.json").json()) as { version?: string }
+if (desktopManifest.version !== version) {
+  throw new Error(`desktop package version ${JSON.stringify(desktopManifest.version)} does not match VERSION ${version}`)
+}
 // The Linux binaries cannot be probed from the Windows job; the Linux jobs
 // run `--version` on them before uploading. Here we only check they exist
 // and are plausibly compiled CLIs, then publish them under stable asset

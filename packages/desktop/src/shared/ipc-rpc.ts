@@ -5,6 +5,7 @@ import { EventRpcs } from "./ipc-rpc/events"
 import { PluginRpcs } from "./ipc-rpc/plugins"
 import { FileRpcs } from "./ipc-rpc/files"
 import { MenuRpcs } from "./ipc-rpc/menu"
+import { OpenCodeRpcs } from "./ipc-rpc/opencode"
 import { StorageRpcs } from "./ipc-rpc/storage"
 import { WindowRpcs } from "./ipc-rpc/window"
 
@@ -13,6 +14,8 @@ export { AppRpcs } from "./ipc-rpc/app"
 export { CredentialRpcs } from "./ipc-rpc/credentials"
 
 export { EventRpcs } from "./ipc-rpc/events"
+
+export { OpenCodeRpcs } from "./ipc-rpc/opencode"
 
 export { PluginRpcs } from "./ipc-rpc/plugins"
 
@@ -26,6 +29,7 @@ export { WindowRpcs } from "./ipc-rpc/window"
 
 export const DesktopRpcs = AppRpcs.merge(
   CredentialRpcs,
+  OpenCodeRpcs,
   StorageRpcs,
   FileRpcs,
   WindowRpcs,

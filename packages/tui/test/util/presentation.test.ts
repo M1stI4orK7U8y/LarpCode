@@ -18,12 +18,12 @@ test("formats session continuation summary", () => {
 })
 
 test("tells the user to start OpenCode again after an update", () => {
-  expect(rows(epilogue({ updatedVersion: "2.0.0" }))).toEqual(["  Run opencode to use 2.0.0"])
+  expect(rows(epilogue({ updatedVersion: "2.0.0" }))).toEqual(["  Run larpcode to use 2.0.0"])
 })
 
 test("keeps the session continuation after an update", () => {
   expect(rows(epilogue({ session: { title: "A session", sessionID: "ses_123" }, updatedVersion: "2.0.0" }))).toEqual([
-    "  Run opencode to use 2.0.0",
+    "  Run larpcode to use 2.0.0",
     "  Session   A session",
     "  Continue  larpcode -s ses_123",
   ])

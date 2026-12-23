@@ -13,7 +13,10 @@ plugin({
   name: "solid-jsx-runtime",
   setup(build) {
     build.onLoad({ filter: /\.[jt]sx$/ }, async (args) => ({
-      contents: transpiler.transformSync(await Bun.file(args.path).text()),
+      // Bun.Transpiler emits references to its JSX runtime helpers without the import line, so inject it.
+      contents:
+        `import { jsx as jsx_w77yafs4, jsxs as jsxs_eh6c78nj, Fragment as Fragment_8vg9x3sq } from "solid-js/h/jsx-runtime"\n` +
+        transpiler.transformSync(await Bun.file(args.path).text()),
       loader: "js",
     }))
   },

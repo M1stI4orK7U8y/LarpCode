@@ -583,6 +583,69 @@ describe("Provider and Model", () => {
     }),
   )
 
+  it.effect("never makes the LarpCode provider the implicit default while an OpenCode model is usable", () =>
+    Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      const larpcode = Provider.ID.make("larpcode")
+      yield* providers.transform((editor) => {
+        editor.update(Provider.ID.opencode, () => {})
+        ;["muse-spark-1.3-contributor-free", "new-free", "deepseek-v4.1-flash-free", "big-pickle"].forEach(
+          (id, index) =>
+            editor.models.update(Provider.ID.opencode, Model.ID.make(id), (model) => {
+              model.time.released = 4000 - index * 1000
+            }),
+        )
+        editor.update(larpcode, () => {})
+        editor.models.update(larpcode, Model.ID.make("free"), (model) => {
+          model.time.released = 9000
+          model.cost = []
+        })
+      })
+
+      expect((yield* models.available()).map((model) => `${model.providerID}/${model.id}`)).toEqual([
+        "opencode/big-pickle",
+        "opencode/deepseek-v4.1-flash-free",
+        "opencode/muse-spark-1.3-contributor-free",
+        "opencode/new-free",
+        "larpcode/free",
+      ])
+      expect((yield* models.default())?.id).toBe(Model.ID.make("big-pickle"))
+    }),
+  )
+
+  it.effect("never makes the LarpCode provider the implicit default when a paid model is available", () =>
+    Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      const larpcode = Provider.ID.make("larpcode")
+      const other = Provider.ID.make("other")
+      yield* providers.transform((editor) => {
+        editor.update(larpcode, () => {})
+        editor.models.update(larpcode, Model.ID.make("free"), (model) => {
+          model.time.released = 9000
+          model.cost = []
+        })
+        editor.update(other, () => {})
+        editor.models.update(other, Model.ID.make("paid"), (model) => {
+          model.time.released = 1000
+          model.cost = [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(1),
+              cache: { read: Money.USDPerMillionTokens.zero, write: Money.USDPerMillionTokens.zero },
+            },
+          ]
+        })
+      })
+
+      expect((yield* models.default())?.id).toBe(Model.ID.make("paid"))
+
+      yield* models.transform((editor) => editor.default.set(larpcode, Model.ID.make("free")))
+      expect((yield* models.default())?.id).toBe(Model.ID.make("free"))
+    }),
+  )
+
   it.effect("keeps the newest default when a paid model is available", () =>
     Effect.gen(function* () {
       const providers = yield* Provider.Service

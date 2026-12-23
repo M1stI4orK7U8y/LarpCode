@@ -10,9 +10,11 @@ import {
 } from "@opencode/client"
 import { Credential } from "@opencode/schema/credential"
 import { CredentialLegacy } from "@opencode/schema/credential-legacy"
+import { Permission } from "@opencode/schema/permission"
 import { Session } from "@opencode/schema/session"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import { SessionMessage } from "@opencode/schema/session-message"
+import { PersistedRevert } from "@opencode/schema/session-revert"
 import { Database } from "#zed-sqlite"
 import { errorMessage } from "./error"
 
@@ -90,6 +92,8 @@ const databaseName = /^opencode(?:-[a-zA-Z0-9._-]+)?\.db$/i
 const decodeMessage = Schema.decodeUnknownSync(SessionMessage.Info)
 const encodeMessage = Schema.encodeSync(SessionMessage.Info)
 const decodeCredential = Schema.decodeUnknownSync(CredentialLegacy.Value)
+const decodePermissions = Schema.decodeUnknownSync(Permission.Ruleset)
+const decodeRevert = Schema.decodeUnknownSync(PersistedRevert)
 
 /** OpenCode databases, most explicit source first. Tests and advanced users can point these at a copied profile. */
 export function findOpenCodeDatabases(options: { readonly home?: string } = {}) {
@@ -362,7 +366,7 @@ export function readOpenCodeSession(input: {
     hydrateMedia(db, messages, tables.has("blob"))
 
     return {
-      info: sessionInfo(row, input.directory),
+      info: sessionInfo(row, input.directory, ids),
       messages: messages.map((message) => {
         try {
           // Stored messages are flat, exactly like the rows `core` decodes from SQLite.
@@ -545,10 +549,18 @@ function unavailable(mime: string, name?: string) {
   return `[media unavailable: ${name === undefined ? mime : `${name} (${mime})`}]`
 }
 
-function sessionInfo(row: Record_, directory: string): ExperimentalSessionImportInput["info"] {
+function sessionInfo(
+  row: Record_,
+  directory: string,
+  ids: ReadonlyMap<string, string>,
+): ExperimentalSessionImportInput["info"] {
   const model = parseRecord(row.model)
   const metadata = parseRecord(row.metadata)
   const outcome = text(row.idle_outcome)
+  const permissions =
+    row.permission === null || row.permission === undefined ? undefined : decodePermissions(parseJson(row.permission))
+  const revert =
+    row.revert === null || row.revert === undefined ? undefined : remapRevert(decodeRevert(parseJson(row.revert)), ids)
   return {
     id: Session.ID.create(),
     // The server resolves the destination project from `location`; the source id is
@@ -581,8 +593,23 @@ function sessionInfo(row: Record_, directory: string): ExperimentalSessionImport
     },
     ...(title(row.title) ? { title: title(row.title) } : {}),
     ...(metadata ? { metadata: metadata as NonNullable<ExperimentalSessionImportInput["info"]["metadata"]> } : {}),
+    ...(permissions ? { permissions } : {}),
+    ...(revert ? { revert } : {}),
     location: { directory },
   }
+}
+
+/** Fresh message ids mean staged revert state has to point at the imported copy of the same message. */
+function remapRevert(revert: ReturnType<typeof decodeRevert>, ids: ReadonlyMap<string, string>) {
+  const next = ids.get(revert.messageID)
+  // A revert only makes sense against a message that came with the transcript. A dangling pointer would block the
+  // imported session from running, so it is dropped instead.
+  if (!next) return undefined
+  return { ...revert, messageID: SessionMessage.ID.make(next) }
+}
+
+function parseJson(value: unknown) {
+  return typeof value === "string" ? (JSON.parse(value) as unknown) : value
 }
 
 function timeValue(key: "busy" | "idle" | "viewed", value: unknown) {

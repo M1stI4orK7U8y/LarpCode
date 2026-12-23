@@ -10,7 +10,9 @@ node_modules
 *~
 playground
 tmp
+
 dist
+dist-fixed
 dist-node
 ts-dist
 out
@@ -53,6 +55,7 @@ installer/app/
 installer/dist/
 installer/.deps-download/
 installer/.electron-download/
+installer/deps/warp/
 installer/deps/tor/
 installer/deps/impersonate/
 installer/deps/electron/

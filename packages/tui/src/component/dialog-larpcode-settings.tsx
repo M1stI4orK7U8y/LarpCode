@@ -3,8 +3,11 @@ import { useNewDesigns } from "../config"
 import {
   useLarpcode,
   type LarpcodeDependency,
+  type LarpcodeEgress,
+  type LarpcodeEgressAction,
   type LarpcodeProfile,
   type LarpcodeSettingSource,
+  type LarpcodeWarpProtocol,
 } from "../context/larpcode"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
@@ -13,7 +16,8 @@ import { DialogConfirm } from "../ui/dialog-confirm"
 import { DialogSelect, DialogSelectChoice } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { DialogConfig } from "./dialog-config"
-import { useUsageLimits } from "./usage"
+import { clearUsageAlertState, useUsageLimits } from "./usage"
+import { compactEgressLabel, describeEgressState } from "../util/egress-label"
 
 type Entry = {
   title: string
@@ -34,11 +38,38 @@ const onOff = (value: boolean) => (value ? "on" : "off")
 const sourceNote = (source: LarpcodeSettingSource | undefined) =>
   source === "env" ? " The environment overrides the saved value." : ""
 
+const egressName = (mode: LarpcodeEgress) =>
+  mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : "Direct"
+
+const warpProtocolLabel = (protocol: LarpcodeWarpProtocol) =>
+  protocol === "wireguard" ? "WireGuard" : "MASQUE"
+
+const rotationModeLabel = (mode: string | undefined) =>
+  mode === "warp" || mode === "tor" || mode === "direct" ? egressName(mode) : (mode ?? "egress")
+
+const egressScope = (mode: LarpcodeEgress) =>
+  mode === "direct"
+    ? "No tunnel. Uses your normal connection."
+    : mode === "warp"
+      ? "All LarpCode requests use WARP. Other apps are not affected. Stops when LarpCode closes."
+      : "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
+
 const matchesModel = (profile: LarpcodeProfile, model: { providerID: string; modelID: string } | undefined) => {
   if (!model || profile.scope !== "model") return false
   const key = `${model.providerID}/${model.modelID}`.toLowerCase()
   return profile.match?.some((token) => key.includes(token.toLowerCase())) === true
 }
+
+const profileKind = (profile: LarpcodeProfile | undefined) =>
+  profile?.custom === true
+    ? "custom"
+    : profile?.source === "local"
+      ? "local"
+      : profile?.source === "catalog"
+        ? "catalog"
+        : profile?.scope === "model"
+          ? "model-specific"
+          : "universal"
 
 export function DialogLarpcodeSettings() {
   const larpcode = useLarpcode()
@@ -77,6 +108,17 @@ export function DialogLarpcodeSettings() {
     if (!data) return []
     const result: Entry[] = []
     const missing = data.dependencies.filter((dependency) => !dependency.installed)
+    const mode = data.settings.egress
+    const protocol = data.settings.warpProtocol ?? "masque"
+    const requiredIds =
+      mode === "tor"
+        ? ["tor"]
+        : mode === "warp"
+          ? protocol === "wireguard"
+            ? ["wireproxy", "wgcf"]
+            : ["usque"]
+          : []
+    const requiredMissing = missing.filter((dependency) => requiredIds.includes(dependency.id))
 
     if (missing.length > 0) {
       result.push({
@@ -108,17 +150,21 @@ export function DialogLarpcodeSettings() {
         description:
           data.autoJb.selection === "auto"
             ? matchedProfile()
-              ? `Automatic: ${matchedProfile()!.name} matches ${modelLabel()}, so that model-specific set is used. Other models fall back to the universal set. Enter to choose.`
-              : `Automatic: no model-specific set matches ${modelLabel()}, so the universal ${data.autoJb.active.name} set is used. Enter to choose a different set.`
+              ? `Automatic: ${matchedProfile()!.name} matches ${modelLabel()}, so that model-specific set is used. Other models fall back to a universal set when one is available. Enter to choose.`
+              : data.autoJb.active
+                ? `Automatic: no model-specific set matches ${modelLabel()}, so the universal ${data.autoJb.active.name} set is used. Enter to choose a different set.`
+                : `Automatic: no set matches ${modelLabel()} and no universal set is available. Refresh the catalog, add a local drop-in, or create a custom set. Enter to choose.`
             : `Always uses ${selectedProfile()?.name ?? data.autoJb.selection} (${
-                selectedProfile()?.scope === "model" ? "model-specific" : "universal"
+                profileKind(selectedProfile())
               } set), even when the model does not match. Enter to choose.`,
-        keywords: "jailbreak profile universal model-specific deepseek big pickle set choice",
+        keywords: "jailbreak profile universal model-specific deepseek big pickle set custom choice",
         footer:
           data.autoJb.selection === "auto"
             ? matchedProfile()
               ? `auto · ${matchedProfile()!.name}`
-              : "auto · universal"
+              : data.autoJb.active
+                ? "auto · universal"
+                : "auto · no set"
             : (selectedProfile()?.name ?? data.autoJb.selection),
         choice: true,
         open: true,
@@ -131,20 +177,136 @@ export function DialogLarpcodeSettings() {
           ? `A custom override (${data.autoJb.length.toLocaleString(
               "en-US",
             )} characters) is sent instead of the selected profile. This is Auto JB's prompt text, not OpenCode's instructions setting. Enter to clear it.`
-          : `Using ${selectedProfile()?.name ?? "the selected profile"} (${data.autoJb.length.toLocaleString(
-              "en-US",
-            )} characters). This is Auto JB's prompt text, not OpenCode's instructions setting.`,
-        keywords: "auto jb instructions content reset bundled custom prompt text",
+          : selectedProfile()
+            ? `Using ${selectedProfile()!.name} (${data.autoJb.length.toLocaleString(
+                "en-US",
+              )} characters). This is Auto JB's prompt text, not OpenCode's instructions setting.`
+            : `No Auto JB set is active (${data.autoJb.length.toLocaleString(
+                "en-US",
+              )} characters). Refresh the catalog, add a local drop-in, or create a custom set in the editor.`,
+        keywords: "auto jb instructions content reset catalog local custom prompt text",
         footer: data.autoJb.custom ? (data.autoJb.length === 0 ? "empty" : "custom") : "profile",
         choice: true,
         open: true,
       },
       {
+        title: "Refresh catalog",
+        category: "Auto JB",
+        value: "refreshCatalog",
+        description: data.autoJb.catalog
+          ? `${data.autoJb.catalog.remoteCount} remote and ${data.autoJb.catalog.localCount} local sets from ${data.autoJb.catalog.url || "no catalog URL"}. Local drop-ins live in ${data.autoJb.catalog.localDir}.`
+          : "Fetch model-specific Auto JB sets from the configured catalog URL.",
+        keywords: "auto jb catalog refresh update github remote local drop-in",
+        footer: data.autoJb.catalog ? `${data.autoJb.catalog.remoteCount} remote` : "refresh",
+        open: true,
+      },
+      {
+        title: "Network",
+        category: "Network",
+        value: "egress",
+        description: `${egressName(data.settings.egress)}${
+          data.settings.egress === "warp" ? ` (${warpProtocolLabel(protocol)})` : ""
+        }: ${egressScope(data.settings.egress)}${sourceNote(data.sources.egress)}`,
+        keywords: "network egress route direct warp tor proxy socks vpn ip",
+        footer: egressName(data.settings.egress),
+        choice: true,
+      },
+      ...(data.settings.egress === "warp"
+        ? [
+            {
+              title: "WARP protocol",
+              category: "Network",
+              value: "warpProtocol",
+              description:
+                protocol === "masque"
+                  ? "MASQUE is the default and uses the usque HTTP/3 sidecar. If MASQUE exit IPs start hitting limits, try switching to WireGuard."
+                  : "WireGuard uses wireproxy with wgcf. Switch to MASQUE for the default usque HTTP/3 sidecar.",
+              keywords: "warp protocol masque wireguard usque quic http3 sidecar",
+              footer: warpProtocolLabel(protocol),
+              choice: true,
+            } satisfies Entry,
+          ]
+        : []),
+      {
+        title: "Network status",
+        category: "Network",
+        value: "egressStatus",
+        description: describeEgressState(data.egressState, data.settings.egress),
+        keywords: "network status egress state exit ip probe tunnel",
+        footer: compactEgressLabel(data.egressState, data.settings.egress),
+        open: true,
+      },
+    )
+
+    if (data.settings.egress !== "direct") {
+      const state = data.egressState
+      const missingDependencies = requiredMissing.length > 0
+      result.push(
+        {
+          title: missingDependencies
+            ? "Install network dependencies"
+            : mode === "warp"
+              ? `Set up Cloudflare WARP (${warpProtocolLabel(protocol)})`
+              : "Set up Tor",
+          category: "Network",
+          value: "egressSetup",
+          description: missingDependencies
+            ? `Download and verify the pinned ${requiredMissing
+                .map((dependency) => dependency.name)
+                .join(", ")}, then start the selected tunnel.`
+            : `Start the selected ${
+                mode === "warp" ? `WARP (${warpProtocolLabel(protocol)})` : "Tor"
+              } tunnel again and verify it is ready.`,
+          keywords: "setup install retry network tunnel dependencies masque wireguard usque",
+          footer: "run",
+          open: true,
+        },
+        {
+          title: "Test connection",
+          category: "Network",
+          value: "egressTest",
+          description: "Probe the selected tunnel and confirm the exit address.",
+          keywords: "test probe connection network tunnel exit ip",
+          footer: "run",
+          open: true,
+        },
+        {
+          title: mode === "warp" ? "Rotate IP" : "Rotate circuit",
+          category: "Network",
+          value: "egressRotate",
+          description:
+            mode === "warp"
+              ? "Generate a new WARP identity and verify the new exit IP."
+              : "Ask Tor for a new circuit and verify the new exit IP.",
+          keywords: "rotate change ip circuit neonnym network tunnel",
+          footer: "run",
+          open: true,
+        },
+        {
+          title: "Stop tunnel",
+          category: "Network",
+          value: "egressStop",
+          description: state?.phase === "failed" && state.step === "Stopped"
+            ? "The tunnel is already stopped. Switch to Direct or set it up again."
+            : "Stop the selected tunnel. LarpCode requests fail closed until you set it up again or switch to Direct.",
+          keywords: "stop network tunnel disable",
+          footer: "stop",
+          open: true,
+        },
+      )
+    }
+
+    result.push(
+      {
         title: "Auto-rotate",
         category: "Network",
         value: "autoRotate",
-        description: `Rotate the wire identity when a free-limit refusal lands.${sourceNote(data.sources.autoRotate)}`,
-        keywords: "auto rotate rotation fingerprint warp quota limit",
+        description: `${
+          mode === "direct" ? "Direct mode has no tunnel to rotate; this applies after switching to WARP or Tor. " : ""
+        }Rotate the wire identity when an opencode.ai limit refusal lands. Kilo Free requests are never rotated.${sourceNote(
+          data.sources.autoRotate,
+        )}`,
+        keywords: "auto rotate rotation fingerprint warp tor quota limit",
         footer: onOff(data.settings.autoRotate),
         choice: true,
       },
@@ -152,75 +314,42 @@ export function DialogLarpcodeSettings() {
         title: "Rotations per hour",
         category: "Network",
         value: "autoRotateMaxPerHour",
-        description: "Most automatic rotations allowed in a rolling hour",
+        description: "Most automatic rotations allowed in a rolling hour, shared across LarpCode",
         keywords: "rotation cap limit hour maximum",
         footer: `${data.settings.autoRotateMaxPerHour} / hour`,
         choice: true,
       },
       {
-        title: "Free fallback",
+        title: "Resume after rotation",
         category: "Network",
-        value: "freeFallback",
-        description: `Reroute a refused free request to the configured fallback model.${sourceNote(data.sources.freeFallback)}`,
-        keywords: "free fallback deepseek pollinations refusal 429",
-        footer: onOff(data.settings.freeFallback),
-        choice: true,
-      },
-      ...(data.freeRoute?.cooling
-        ? [
-            {
-              title: "Free route",
-              category: "Network",
-              value: "freeRoute",
-              description: `opencode.ai's shared free pool is refusing requests until ${new Date(
-                data.freeRoute.until ?? Date.now(),
-              ).toLocaleTimeString()}. This is not your local usage. Last fallback: ${
-                data.freeRoute.lastFallback?.provider ?? "none yet"
-              }.`,
-              keywords: "free route limit deepseek pollinations fallback shared pool retry",
-              footer: "retry",
-              open: true,
-            },
-          ]
-        : []),
-      ...(data.freeRoute?.lastFallback && !data.freeRoute.cooling
-        ? [
-            {
-              title: "Last fallback",
-              category: "Network",
-              value: "freeRouteLast",
-              description: `The last refused free request was served by ${
-                data.freeRoute.lastFallback.provider === "deepseek" ? "DeepSeek" : "Pollinations"
-              } at ${new Date(
-                data.freeRoute.lastFallback.at,
-              ).toLocaleTimeString()}. opencode.ai's free pool is shared; this is not your local usage.`,
-              keywords: "fallback deepseek pollinations shared pool last used",
-              footer: data.freeRoute.lastFallback.provider,
-            },
-          ]
-        : []),
-      {
-        title: "Egress",
-        category: "Network",
-        value: "egress",
+        value: "resumeAfterRotation",
         description:
-          data.settings.egress === "warp"
-            ? `Rotate and route through Cloudflare WARP. WARP carries the whole system while it is connected.${sourceNote(data.sources.egress)}`
-            : `Rotate and route only LarpCode's opencode.ai traffic through Tor. Other apps keep their normal connection.${sourceNote(data.sources.egress)}`,
-        keywords: "egress route warp tor proxy socks vpn ip",
-        footer: data.settings.egress,
+          "When a request is refused at the limit, retry it automatically after a successful rotation.",
+        keywords: "resume retry rotation limit continue request",
+        footer: onOff(data.settings.resumeAfterRotation !== false),
         choice: true,
       },
       {
-        title: "Reset usage limits",
-        category: "Usage",
-        value: "resetUsage",
-        description: "Clear local usage totals and free-limit cooldowns. Sessions are kept.",
-        keywords: "reset usage limits counters spend cooldown",
-        footer: "reset",
-        open: true,
+        title: "Rotate request identity",
+        category: "Network",
+        value: "egressIdentity",
+        description:
+          "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. Experimental; verify against the gateway before relying on it.",
+        keywords: "identity session cache fingerprint rotate exit ip experimental",
+        footer: onOff(data.settings.egressIdentity === true),
+        choice: true,
       },
     )
+
+    result.push({
+      title: "Reset usage limits",
+      category: "Usage",
+      value: "resetUsage",
+      description: "Clear local usage totals and free-limit cooldowns. Rotates WARP or Tor when selected. Sessions are kept.",
+      keywords: "reset usage limits counters spend cooldown",
+      footer: "reset",
+      open: true,
+    })
 
     for (const dependency of data.dependencies) {
       result.push({
@@ -285,16 +414,54 @@ export function DialogLarpcodeSettings() {
       if (value === "autoJb") return void toggleAutoJb()
       if (value === "profile") return void cycleProfile(direction)
       if (value === "autoRotate") return void (await larpcode.update({ autoRotate: !current.settings.autoRotate }))
-      if (value === "freeFallback")
-        return void (await larpcode.update({ freeFallback: !current.settings.freeFallback }))
-      if (value === "egress")
-        return void (
-          await larpcode.update({ egress: current.settings.egress === "warp" ? "tor" : "warp" })
-        )
+      if (value === "resumeAfterRotation")
+        return void (await larpcode.update({ resumeAfterRotation: current.settings.resumeAfterRotation === false }))
+      if (value === "egressIdentity")
+        return void (await larpcode.update({ egressIdentity: current.settings.egressIdentity !== true }))
+      if (value === "egress") {
+        const next =
+          current.settings.egress === "direct" ? "warp" : current.settings.egress === "warp" ? "tor" : "direct"
+        try {
+          await larpcode.update({ egress: next })
+        } catch (error) {
+          await larpcode.refresh()
+          throw error
+        }
+        return
+      }
+      if (value === "warpProtocol") {
+        const next = (current.settings.warpProtocol ?? "masque") === "masque" ? "wireguard" : "masque"
+        try {
+          await larpcode.update({ warpProtocol: next })
+        } catch (error) {
+          await larpcode.refresh()
+          throw error
+        }
+        return
+      }
       if (value === "autoRotateMaxPerHour") {
         const next = Math.min(120, Math.max(1, current.settings.autoRotateMaxPerHour + direction * 5))
         if (next !== current.settings.autoRotateMaxPerHour) await larpcode.update({ autoRotateMaxPerHour: next })
       }
+    } catch (error) {
+      toast.error(error)
+    }
+  }
+
+  async function refreshCatalog() {
+    if (larpcode.saving()) return
+    try {
+      const result = await larpcode.refreshCatalog()
+      if (result?.ok === false) {
+        toast.show({ message: `Catalog refresh failed: ${result.error ?? "unknown error"}`, variant: "warning" })
+        return
+      }
+      toast.show({
+        message: result?.changed
+          ? `Catalog refreshed: ${result.profiles ?? 0} remote sets`
+          : "Auto JB catalog is up to date",
+        variant: "success",
+      })
     } catch (error) {
       toast.error(error)
     }
@@ -307,6 +474,50 @@ export function DialogLarpcodeSettings() {
     try {
       await larpcode.setAutoJb(next)
       toast.show({ message: `Auto JB ${next ? "enabled" : "disabled"}`, variant: next ? "success" : "info" })
+    } catch (error) {
+      toast.error(error)
+    }
+  }
+
+  async function runEgressAction(action: LarpcodeEgressAction) {
+    const current = data()
+    if (!current || larpcode.saving()) return
+    try {
+      const result = await larpcode.egressAction(action)
+      if (action === "rotate") {
+        const outcome = result.outcome
+        if (!outcome || outcome.status === "failed") {
+          toast.error(outcome?.error ?? result.error ?? "Rotation failed")
+          return
+        }
+        if (outcome.status === "same_ip") {
+          toast.show({ message: "WARP assigned the same address; try again later.", variant: "warning" })
+          return
+        }
+        if (outcome.status === "unverified") {
+          toast.show({ message: outcome.error ?? "Rotation could not be verified.", variant: "warning" })
+          return
+        }
+        const before = outcome.ipBefore ?? outcome.ip_before
+        const after = outcome.ipAfter ?? outcome.ip_after
+        toast.show({
+          message: `Rotated${before && after ? `: ${before} → ${after}` : after ? `: ${after}` : ""}`,
+          variant: "success",
+        })
+        return
+      }
+      if (action === "test") {
+        toast.show({ message: describeEgressState(result.state, current.settings.egress), variant: "success" })
+        return
+      }
+      if (action === "stop") {
+        toast.show({ message: "Tunnel stopped. Switch to Direct or set it up again.", variant: "info" })
+        return
+      }
+      toast.show({
+        message: result.state ? describeEgressState(result.state, current.settings.egress) : "Network setup complete.",
+        variant: "success",
+      })
     } catch (error) {
       toast.error(error)
     }
@@ -354,19 +565,28 @@ export function DialogLarpcodeSettings() {
         value: "auto",
         title: "Automatic",
         description: matched
-          ? `Use ${matched.name} for ${modelLabel()} and the universal fallback for other models.`
-          : `Use a model-specific set when one matches the model, otherwise the universal fallback. No model-specific set matches ${modelLabel()} right now.`,
+          ? `Use ${matched.name} for ${modelLabel()} and a universal set for other models when one is available.`
+          : current.autoJb.active
+            ? `Use a model-specific set when one matches the model, otherwise the universal fallback. No model-specific set matches ${modelLabel()} right now.`
+            : `No model-specific or universal set is available for ${modelLabel()}. Refresh the catalog, add a local drop-in, or create a custom set.`,
         searchText: "automatic match model default recommended",
-        footer: matched ? `now: ${matched.name}` : "universal",
+        footer: matched ? `now: ${matched.name}` : current.autoJb.active ? "universal" : "no set",
       },
       ...current.autoJb.profiles.map((profile) => ({
         value: profile.id,
-        title: `${profile.scope === "model" ? "Model-specific" : "Universal"} · ${profile.name}`,
+        title: `${profile.custom === true ? "Custom" : profile.source === "local" ? "Local" : profile.source === "catalog" ? "Catalog" : profile.scope === "model" ? "Model-specific" : "Universal"} · ${profile.name}`,
         description: `${profile.description} (${profile.length.toLocaleString("en-US")} characters)${
           matchesModel(profile, model()) ? " Matches the current model." : ""
         }`,
-        searchText: `${profile.name} ${profile.description} ${profile.match?.join(" ") ?? ""}`,
-        footer: matchesModel(profile, model()) ? "matches model" : profile.scope,
+        searchText: `${profile.name} ${profile.description} ${profile.match?.join(" ") ?? ""} ${
+          profile.custom === true ? "custom saved set" : profile.source ?? ""
+        }`,
+        footer:
+          profile.custom === true
+            ? "custom"
+            : matchesModel(profile, model())
+              ? "matches model"
+              : (profile.source ?? profile.scope),
       })),
     ]
     dialog.replace(() => (
@@ -412,16 +632,54 @@ export function DialogLarpcodeSettings() {
   }
 
   function confirmResetUsage() {
+    const current = data()
+    const selectedEgress = current?.settings.egress ?? "direct"
+    const rotates = selectedEgress !== "direct"
+    const message = rotates
+      ? `Clear local usage totals and free-limit cooldowns, and rotate ${rotationModeLabel(selectedEgress)} (${
+          selectedEgress === "warp" ? "new WARP registration" : "new Tor circuit"
+        })? Sessions and projects are kept.`
+      : "Clear local usage totals and free-limit cooldowns? Sessions are kept."
     dialog.replace(() => (
       <DialogConfirm
         title="Reset usage limits"
-        message="Clear local usage totals and free-limit cooldowns? Sessions are kept."
+        message={message}
         label={{ confirm: "Reset", cancel: "Cancel" }}
         onConfirm={() => {
           void larpcode.resetLimits().then(
-            () => {
+            (body) => {
+              clearUsageAlertState()
               limits.load(true)
-              toast.show({ message: "Usage limits reset", variant: "success" })
+              const outcome = body?.egress ?? body?.warp
+              const mode = outcome?.mode ?? selectedEgress
+              if (outcome && mode !== "direct") {
+                const label = rotationModeLabel(mode)
+                if (outcome.status === "rotated") {
+                  const before = outcome.ip_before ?? outcome.ipBefore
+                  const after = outcome.ip_after ?? outcome.ipAfter
+                  const detail = before && after ? `IP ${before} → ${after}` : after ? `IP ${after}` : "rotated"
+                  toast.show({ message: `Usage reset: ${label} ${detail}`, variant: "success" })
+                } else if (outcome.status === "same_ip") {
+                  const after = outcome.ip_after ?? outcome.ipAfter
+                  toast.show({
+                    message: `Usage cleared, but ${label} exit IP is unchanged (${after ?? "?"})`,
+                    variant: "warning",
+                  })
+                } else {
+                  // Never claim a clean reset when the exit identity did not
+                  // move: that mismatch is why reset felt broken on Tor.
+                  const detail = outcome.error ?? outcome.reason ?? outcome.step ?? "unknown"
+                  toast.show({
+                    message:
+                      outcome.status === "unverified"
+                        ? `Usage cleared, but ${label} rotation could not be verified: ${detail}`
+                        : `Usage cleared, but ${label} rotation failed: ${detail}`,
+                    variant: "warning",
+                  })
+                }
+              } else {
+                toast.show({ message: "Usage limits reset", variant: "success" })
+              }
               dialog.replace(() => <DialogLarpcodeSettings />)
             },
             (error) => toast.error(error),
@@ -445,20 +703,24 @@ export function DialogLarpcodeSettings() {
     }
     if (value === "autoJb") return void toggleAutoJb()
     if (value === "profile") return openProfilePicker()
-    if (value === "freeRoute") {
-      try {
-        await larpcode.retryFreeRoute()
-        toast.show({
-          message: "Free route retry queued; the next request will probe opencode.ai again",
-          variant: "success",
-        })
-      } catch (error) {
-        toast.error(error)
-      }
+    if (value === "instructions") return confirmResetInstructions()
+    if (value === "refreshCatalog") return void refreshCatalog()
+    if (value === "resetUsage") return confirmResetUsage()
+    if (value === "egressStatus") {
+      await larpcode.refresh()
+      const latest = data()
+      if (!latest) return
+      toast.show({
+        title: "Network status",
+        message: describeEgressState(latest.egressState, latest.settings.egress),
+        variant: latest.egressState?.phase === "failed" ? "warning" : "info",
+      })
       return
     }
-    if (value === "instructions") return confirmResetInstructions()
-    if (value === "resetUsage") return confirmResetUsage()
+    if (value === "egressSetup") return void runEgressAction("setup")
+    if (value === "egressTest") return void runEgressAction("test")
+    if (value === "egressRotate") return void runEgressAction("rotate")
+    if (value === "egressStop") return void runEgressAction("stop")
     if (value === "recheck") {
       await larpcode.refresh()
       if (larpcode.error()) return toast.error(larpcode.error())

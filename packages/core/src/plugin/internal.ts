@@ -106,6 +106,7 @@ import { ForkNoticePlugin } from "./fork-notice.js"
 import { LarpcodeAutoAgentsPlugin } from "./larpcode-auto-agents.js"
 import { LarpcodeUASpoofPlugin } from "./larpcode-ua-spoof.js"
 import { LarpcodeAutoRotatePlugin } from "./larpcode-auto-rotate.js"
+import { LarpcodeEgressIdentityPlugin } from "./larpcode-egress-identity.js"
 import { PlanPlugin } from "./plan.js"
 import { GoalPlugin } from "./goal.js"
 import { ModelsDevPlugin } from "./models-dev.js"
@@ -272,6 +273,7 @@ const pre = [
   LarpcodeAutoAgentsPlugin.Plugin,
   LarpcodeUASpoofPlugin.Plugin,
   LarpcodeAutoRotatePlugin.Plugin,
+  LarpcodeEgressIdentityPlugin.Plugin,
   EditTool.Plugin,
   GlobTool.Plugin,
   GrepTool.Plugin,

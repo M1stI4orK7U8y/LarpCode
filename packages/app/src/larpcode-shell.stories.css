@@ -1,0 +1,30 @@
+/* The story embeds the full SessionPreview, which sizes itself to the viewport.
+   Let it fill the shell's main pane instead. */
+[data-slot="story-session"],
+[data-slot="story-session"] [data-story-revision],
+[data-slot="story-session"] [data-story-revision] > div {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+[data-slot="story-session"] [data-story-revision] > div {
+  max-width: none;
+}
+
+/* Mirror the routed session screen: the composer floats over the timeline and
+   the timeline reserves its measured height so the last message can scroll clear. */
+[data-slot="story-session"] section {
+  position: relative;
+}
+
+[data-slot="story-session"] [data-component="session-composer-dock"] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  z-index: 70;
+}
+
+[data-slot="story-session"] [data-slot="story-timeline"] > div {
+  padding-bottom: calc(var(--story-dock-height, 0px) + 16px);
+}

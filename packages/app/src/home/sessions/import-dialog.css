@@ -1,0 +1,118 @@
+.opencode-import-dialog [data-slot="search-list-row"] {
+  height: auto;
+  min-height: 52px;
+  align-items: center;
+  gap: 12px;
+  padding-block: 6px;
+}
+
+.opencode-import-dialog [data-slot="search-list-row"][aria-disabled="true"] {
+  cursor: default;
+}
+
+.opencode-import-main {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.opencode-import-title,
+.opencode-import-detail,
+.opencode-import-directory {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.opencode-import-title {
+  color: var(--v2-text-text-base);
+  font-size: 13px;
+  font-weight: 530;
+  line-height: var(--line-height-compact);
+  letter-spacing: -0.04px;
+}
+
+.opencode-import-detail {
+  color: var(--v2-text-text-muted);
+  font-size: 13px;
+  font-weight: 440;
+  line-height: var(--line-height-compact);
+  letter-spacing: -0.04px;
+}
+
+.opencode-import-directory {
+  color: var(--v2-text-text-faint);
+  font-size: 12px;
+  font-weight: 440;
+  line-height: var(--line-height-compact);
+  letter-spacing: -0.04px;
+}
+
+.opencode-import-meta {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.opencode-import-state {
+  display: flex;
+  min-height: 120px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px 20px;
+  text-align: center;
+  color: var(--v2-text-text-muted);
+  font-size: 13px;
+  font-weight: 440;
+  line-height: var(--line-height-compact);
+  letter-spacing: -0.04px;
+}
+
+.opencode-import-state-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.opencode-import-state-message {
+  margin: 0;
+  max-width: 360px;
+  overflow-wrap: anywhere;
+}
+
+.opencode-import-footer {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.opencode-import-progress {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  color: var(--v2-text-text-base);
+}
+
+.opencode-import-notices {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--v2-text-text-muted);
+}
+
+.opencode-import-notices p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.opencode-import-notice-error {
+  color: var(--v2-text-text-critical, var(--v2-text-text-muted));
+}

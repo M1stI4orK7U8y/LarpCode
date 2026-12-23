@@ -28,7 +28,10 @@ const tokenSharingMessages = {
 }
 
 const FREE_USAGE_LIMIT_MESSAGE =
-  "opencode.ai's shared free pool is refusing requests. This is not your local usage. LarpCode falls back automatically when enabled; retry or switch models."
+  "opencode.ai's shared free pool is refusing requests. This is not your local usage. Retry or switch models."
+const PAYLOAD_TOO_LARGE_MESSAGE =
+  "Request too large (HTTP 413): The provider rejected this before the model saw it. Remove large images or attachments, shorten the prompt, or compact the session and retry. Some providers report an exceeded context window as 413."
+const KILO_FREE_BUSY_MESSAGE = "Kilo Free is busy. Try again or choose another provider."
 const BUDGET_LIMIT_MESSAGE = "Workspace usage limit reached. Model use is paused until the limit resets."
 const MODEL_BUDGET_LIMIT_MESSAGE = "You've reached the spend limit for this model. Switch models to keep going."
 
@@ -58,6 +61,8 @@ export function toSessionError(cause: unknown): SessionError.Error {
       case "InvalidProviderOutput":
         return providerError("provider.invalid-output", cause.reason)
       case "InvalidRequest":
+        if (cause.reason.classification === "payload-too-large")
+          return { ...providerError("provider.invalid-request", cause.reason), message: PAYLOAD_TOO_LARGE_MESSAGE }
         return providerError("provider.invalid-request", cause.reason)
       case "UnsupportedOperation":
         return providerError("provider.unsupported-operation", cause.reason)
@@ -132,12 +137,30 @@ function unreachable(reason: AIError["reason"]): SessionError.Error {
   }
 }
 
+function isKiloFreeRequest(reason: AIError["reason"]) {
+  const url = reason.http?.url
+  if (!url) return false
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    return host === "api.kilo.ai" || host.endsWith(".api.kilo.ai")
+  } catch {
+    return false
+  }
+}
+
 function providerError(type: string, reason: AIError["reason"]): SessionError.Error {
   const status = reason.http?.status
   const retryAfterMs = "retryAfterMs" in reason ? reason.retryAfterMs : undefined
+  const base = Object.entries(tokenSharingMessages).find(([code]) => reason.body?.includes(code))?.[1] ?? reason.message
+  const message =
+    isKiloFreeRequest(reason) &&
+    (type === "provider.rate-limit" || type === "provider.quota") &&
+    !base.includes(KILO_FREE_BUSY_MESSAGE)
+      ? `${base} ${KILO_FREE_BUSY_MESSAGE}`
+      : base
   return {
     type,
-    message: Object.entries(tokenSharingMessages).find(([code]) => reason.body?.includes(code))?.[1] ?? reason.message,
+    message,
     ...(status === undefined ? {} : { status }),
     ...(reason.body === undefined ? {} : { response: { body: reason.body } }),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),

@@ -2,6 +2,7 @@ import { $ } from "bun"
 import { constants, setPriority } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { resolveDisplayVersion } from "@opencode/script/version"
 import { prepareDevElectron } from "./dev-electron"
 import { downloadCliToResources, windowsify } from "./utils"
 
@@ -11,7 +12,15 @@ type DevOptions = { server: ServerSource; electron: string[] }
 
 async function main() {
   process.env.OPENCODE_CHANNEL = "local"
-  process.env.OPENCODE_VERSION ??= `2.0.0-local-${Date.now()}`
+  const rootVersion = await Bun.file(join(import.meta.dir, "../../../VERSION"))
+    .text()
+    .then((value) => value.trim())
+    .catch(() => "")
+  process.env.OPENCODE_VERSION = resolveDisplayVersion({
+    envVersion: process.env.OPENCODE_VERSION,
+    rootVersion,
+    preview: true,
+  })
   process.env.OPENCODE_DISABLE_CHANNEL_DB = "0"
   const options = selectOptions()
 

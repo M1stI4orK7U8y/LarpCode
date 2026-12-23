@@ -52,7 +52,7 @@ export function SessionComposerRegion(props: {
       {/* Only the docks and composer take the pointer; the gaps beside them belong to the timeline underneath. */}
       <div
         classList={{
-          "w-full px-3 *:pointer-events-auto": true,
+          "w-full px-3 md:px-8 *:pointer-events-auto": true,
           "md:max-w-session md:mx-auto": controller.centered(),
         }}
       >

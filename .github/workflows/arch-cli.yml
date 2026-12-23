@@ -99,6 +99,14 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch installer dependencies (Tor, curl-impersonate, wireproxy, wgcf, usque)
+        env:
+          TOR_EXPERT_URL: ${{ vars.TOR_EXPERT_URL }}
+          TOR_EXPERT_SHA256: ${{ vars.TOR_EXPERT_SHA256 }}
+          CURL_IMPERSONATE_URL: ${{ vars.CURL_IMPERSONATE_URL }}
+          CURL_IMPERSONATE_SHA256: ${{ vars.CURL_IMPERSONATE_SHA256 }}
+        run: bun run script/fetch-installer-deps.ts --target=linux-${{ matrix.arch }}
+
       - name: Build standalone Linux CLI
         shell: bash
         env:

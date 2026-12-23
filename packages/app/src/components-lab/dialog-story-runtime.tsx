@@ -353,9 +353,10 @@ function findMatchingPaths(root: string, query: string, type: string | null) {
 
 type DialogStoryRuntimeOptions = {
   servers?: ServerConnection.Any[]
+  platform?: Partial<Platform>
 }
 
-function createStoryFetch(): typeof fetch {
+export function createStoryFetch(): typeof fetch {
   const encoder = new TextEncoder()
 
   const handler = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -576,14 +577,15 @@ export function DialogStoryRuntime(props: ParentProps<DialogStoryRuntimeOptions>
 
   const storage = createMemoryStorage()
 
-  const platform: Platform = {
+  const platform = {
     platform: "web",
     openExternal() {},
     restart: async () => {},
     notify: async () => {},
     storage,
     fetch: createStoryFetch(),
-  }
+    ...props.platform,
+  } as Platform
 
   const client = new QueryClient({
     defaultOptions: {

@@ -316,6 +316,20 @@ export const DESKTOP_NATIVE_ENGLISH = {
 
   "desktop.contextMenu.spellcheck": "Spellcheck",
   "desktop.contextMenu.spellcheckLanguages": "Spellcheck Languages",
+
+  "desktop.egress.proxyFailed": "WARP proxy failed: {{error}}. Retry in Network settings or switch to Direct.",
+  "desktop.egress.sidecarUnavailable": "The LarpCode server is unavailable, so the WARP proxy cannot be applied.",
+  "desktop.egress.dependencyTitle": "Network dependency missing",
+  "desktop.egress.dependencyMessage": "{{message}} {{hint}}",
+
+  "desktop.update.title": "LarpCode update",
+  "desktop.update.message": "Install version {{version}}?",
+  "desktop.update.detail": "LarpCode will close and reopen.",
+  "desktop.update.install": "Install",
+  "desktop.update.later": "Later",
+  "desktop.update.error.noUpdate": "No update is ready.",
+  "desktop.update.error.installerMissing": "The installer is missing. Antivirus may have quarantined it.",
+  "desktop.update.error.startFailed": "The installer failed to start: {{error}}",
 } as const
 
 export type DesktopNativeKey = keyof typeof DESKTOP_NATIVE_ENGLISH
