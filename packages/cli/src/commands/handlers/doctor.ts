@@ -117,7 +117,9 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
   checks.push({
     name: "Egress mode",
     status: "ok",
-    detail: `${settings.egress} (${sources.egress})${settings.egress === "direct" ? " · normal connection" : ""}`,
+    detail: `${settings.egress} (${sources.egress})${
+      settings.egress === "warp" ? ` · ${settings.warpProtocol} (${sources.warpProtocol})` : ""
+    }${settings.egress === "direct" ? " · normal connection" : ""}`,
   })
 
   const pidFiles = egressPidFiles()
@@ -161,7 +163,14 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
       const needsTunnel = state.mode !== "direct"
       const ready = state.phase === "ready" || state.phase === "active"
       const dependencyNotice =
-        state.phase === "failed" ? dependencyFailureNotice({ mode: state.mode, step: state.step, error: state.error }) : undefined
+        state.phase === "failed"
+          ? dependencyFailureNotice({
+              mode: state.mode,
+              protocol: settings.warpProtocol,
+              step: state.step,
+              error: state.error,
+            })
+          : undefined
       checks.push({
         name: "Egress tunnel",
         status: !needsTunnel
@@ -297,9 +306,11 @@ function egressPidFiles(): string[] {
   if (!existsSync(root)) return []
   try {
     return readdirSync(root).flatMap((owner) =>
-      [path.join(root, owner, "warp", "wireproxy.pid"), path.join(root, owner, "tor", "tor.pid")].filter((file) =>
-        existsSync(file),
-      ),
+      [
+        path.join(root, owner, "warp", "wireproxy.pid"),
+        path.join(root, owner, "warp", "usque.pid"),
+        path.join(root, owner, "tor", "tor.pid"),
+      ].filter((file) => existsSync(file)),
     )
   } catch {
     return []

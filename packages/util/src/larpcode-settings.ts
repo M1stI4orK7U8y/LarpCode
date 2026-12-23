@@ -9,7 +9,8 @@ import { roots } from "#global-roots"
 const FILE = path.join(roots("opencode").data, "larpcode-settings.json")
 
 export type Egress = "direct" | "warp" | "tor"
-export type Key = "autoRotate" | "forceTor" | "egress"
+export type WarpProtocol = "wireguard" | "masque"
+export type Key = "autoRotate" | "forceTor" | "egress" | "warpProtocol"
 export type Source = "env" | "file" | "default"
 
 export const DEFAULT_AUTO_JB_CATALOG_URL =
@@ -20,6 +21,7 @@ export type Stored = {
   autoRotateMaxPerHour?: number
   forceTor?: boolean
   egress?: Egress
+  warpProtocol?: WarpProtocol
   resumeAfterRotation?: boolean
   egressIdentity?: boolean
   autoJbCatalogUrl?: string
@@ -31,6 +33,7 @@ export type Resolved = {
   autoRotateMaxPerHour: number
   forceTor: boolean
   egress: Egress
+  warpProtocol: WarpProtocol
   resumeAfterRotation: boolean
   egressIdentity: boolean
   autoJbCatalogUrl: string
@@ -44,6 +47,7 @@ export const Defaults: Resolved = {
   autoRotateMaxPerHour: 30,
   forceTor: false,
   egress: "direct",
+  warpProtocol: "masque",
   resumeAfterRotation: true,
   egressIdentity: false,
   autoJbCatalogUrl: DEFAULT_AUTO_JB_CATALOG_URL,
@@ -90,6 +94,19 @@ function isEgress(value: unknown): value is Egress {
 function envEgress(name: string): Egress | undefined {
   const value = process.env[name]?.trim().toLowerCase()
   return isEgress(value) ? value : undefined
+}
+
+function isWarpProtocol(value: unknown): value is WarpProtocol {
+  return value === "wireguard" || value === "masque"
+}
+
+function envWarpProtocol(name: string): WarpProtocol | undefined {
+  const value = process.env[name]?.trim().toLowerCase()
+  return isWarpProtocol(value) ? value : undefined
+}
+
+function storedWarpProtocol(value: unknown): WarpProtocol | undefined {
+  return isWarpProtocol(value) ? value : undefined
 }
 
 function storedBool(value: unknown): boolean | undefined {
@@ -150,6 +167,8 @@ export function resolved(): Resolved {
       Defaults.autoRotateMaxPerHour,
     forceTor: egress === "tor",
     egress,
+    warpProtocol:
+      envWarpProtocol("LARPCODE_WARP_PROTOCOL") ?? storedWarpProtocol(state.warpProtocol) ?? Defaults.warpProtocol,
     resumeAfterRotation:
       envBool("LARPCODE_RESUME_AFTER_ROTATION") ??
       storedBool(state.resumeAfterRotation) ??
@@ -174,10 +193,17 @@ export function sources(): Record<Key, Source> {
       : storedEgress(state.egress) !== undefined || storedBool(state.forceTor) !== undefined
         ? "file"
         : "default"
+  const warpProtocolSource: Source =
+    envWarpProtocol("LARPCODE_WARP_PROTOCOL") !== undefined
+      ? "env"
+      : storedWarpProtocol(state.warpProtocol) !== undefined
+        ? "file"
+        : "default"
   return {
     autoRotate: source("LARPCODE_AUTO_ROTATE", state.autoRotate),
     forceTor: egressSource,
     egress: egressSource,
+    warpProtocol: warpProtocolSource,
   }
 }
 
@@ -190,6 +216,7 @@ export function set(patch: Patch): Resolved {
     autoRotateMaxPerHour: storedNumber(current.autoRotateMaxPerHour),
     forceTor: storedBool(current.forceTor),
     egress: storedEgress(current.egress),
+    warpProtocol: storedWarpProtocol(current.warpProtocol),
     resumeAfterRotation: storedBool(current.resumeAfterRotation),
     egressIdentity: storedBool(current.egressIdentity),
     autoJbCatalogUrl: storedString(current.autoJbCatalogUrl),
@@ -215,6 +242,10 @@ export function set(patch: Patch): Resolved {
   } else if (patch.forceTor !== undefined) {
     next.forceTor = Boolean(patch.forceTor)
     next.egress = patch.forceTor ? "tor" : "warp"
+  }
+  if (patch.warpProtocol !== undefined) {
+    if (!isWarpProtocol(patch.warpProtocol)) throw new Error("warpProtocol must be wireguard or masque")
+    next.warpProtocol = patch.warpProtocol
   }
   if (patch.autoRotateMaxPerHour !== undefined) {
     const value = Number(patch.autoRotateMaxPerHour)

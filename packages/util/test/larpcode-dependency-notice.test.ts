@@ -8,8 +8,10 @@ import {
   type Report,
 } from "../src/larpcode-dependencies.js"
 
-function report(installed: Partial<Record<"wireproxy" | "wgcf" | "tor" | "impersonate", boolean>> = {}): Report {
-  const entry = (id: "wireproxy" | "wgcf" | "tor" | "impersonate", name: string) => ({
+function report(
+  installed: Partial<Record<"wireproxy" | "wgcf" | "usque" | "tor" | "impersonate", boolean>> = {},
+): Report {
+  const entry = (id: "wireproxy" | "wgcf" | "usque" | "tor" | "impersonate", name: string) => ({
     id,
     name,
     installed: installed[id] ?? false,
@@ -19,6 +21,7 @@ function report(installed: Partial<Record<"wireproxy" | "wgcf" | "tor" | "impers
   const dependencies = [
     entry("wireproxy", "wireproxy"),
     entry("wgcf", "wgcf"),
+    entry("usque", "usque"),
     entry("tor", "Tor"),
     entry("impersonate", "curl-impersonate"),
   ]
@@ -32,12 +35,17 @@ function report(installed: Partial<Record<"wireproxy" | "wgcf" | "tor" | "impers
 describe("dependency failure notices", () => {
   test("maps modes to the dependencies they need", () => {
     expect(requiredDependencies("warp")).toEqual(["wireproxy", "wgcf"])
+    expect(requiredDependencies("warp", "wireguard")).toEqual(["wireproxy", "wgcf"])
+    expect(requiredDependencies("warp", "masque")).toEqual(["usque"])
     expect(requiredDependencies("tor")).toEqual(["tor"])
     expect(requiredDependencies("direct")).toEqual([])
     expect(requiredDependencies("unknown")).toEqual([])
     expect(missingDependenciesFor("warp", report({ tor: true })).map((dependency) => dependency.id)).toEqual([
       "wireproxy",
       "wgcf",
+    ])
+    expect(missingDependenciesFor("warp", report({ wireproxy: true, wgcf: true }), "masque")).toEqual([
+      expect.objectContaining({ id: "usque", name: "usque" }),
     ])
     expect(missingDependenciesFor("tor", report({ tor: true }))).toEqual([])
   })
@@ -96,6 +104,23 @@ describe("dependency failure notices", () => {
     )
     expect(unknown?.mode).toBe("warp")
     expect(formatDependencyNotice(unknown!)).toContain("Network dependency: Cloudflare WARP needs wireproxy and wgcf.")
+
+    const masque = dependencyFailureNotice(
+      { mode: "warp", protocol: "masque", step: "install-usque", error: "Could not install usque 5.0.0: network down" },
+      report({ wireproxy: true, wgcf: true, usque: true }),
+    )
+    expect(masque).toMatchObject({
+      mode: "warp",
+      ids: ["usque"],
+      names: ["usque"],
+      message: "Cloudflare WARP needs usque.",
+    })
+    const inferredMasque = dependencyFailureNotice(
+      { error: "usque was not found (bundled, managed install, or PATH)." },
+      report({ wireproxy: true, wgcf: true }),
+    )
+    expect(inferredMasque?.ids).toEqual(["usque"])
+    expect(inferredMasque?.names).toEqual(["usque"])
   })
 
   test("ignores non-dependency failures", () => {

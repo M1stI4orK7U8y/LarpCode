@@ -50,7 +50,7 @@ describe("installer dependency pins", () => {
   test.each(targets)("$target uses the runtime manifest URLs, hashes, and licenses", ({ target, platform, arch }) => {
     const pins = installerDepsPins(target)
     expect(pins.target).toBe(target)
-    for (const id of ["wireproxy", "wgcf", "tor", "impersonate"] as EgressDependencyID[]) {
+    for (const id of ["wireproxy", "wgcf", "usque", "tor", "impersonate"] as EgressDependencyID[]) {
       expect(resolveAsset(id, platform, arch)).toEqual(pins[id])
     }
     expect(pins.licenses).toEqual(DEPENDENCY_LICENSES)
@@ -64,6 +64,8 @@ describe("installer dependency pins", () => {
         "warp/wgcf.exe",
         "warp/LICENSE.wireproxy",
         "warp/LICENSE.wgcf",
+        "warp/usque.exe",
+        "warp/LICENSE.usque",
         "tor/tor.exe",
         "tor/geoip",
         "impersonate/curl-impersonate.exe",
@@ -72,6 +74,7 @@ describe("installer dependency pins", () => {
       executables: [
         "warp/wireproxy.exe",
         "warp/wgcf.exe",
+        "warp/usque.exe",
         "tor/tor.exe",
         "impersonate/curl-impersonate.exe",
       ],
@@ -83,12 +86,14 @@ describe("installer dependency pins", () => {
         "warp/wgcf",
         "warp/LICENSE.wireproxy",
         "warp/LICENSE.wgcf",
+        "warp/usque",
+        "warp/LICENSE.usque",
         "tor/tor",
         "tor/geoip",
         "impersonate/curl-impersonate",
         "impersonate/LICENSE",
       ],
-      executables: ["warp/wireproxy", "warp/wgcf", "tor/tor", "impersonate/curl-impersonate"],
+      executables: ["warp/wireproxy", "warp/wgcf", "warp/usque", "tor/tor", "impersonate/curl-impersonate"],
     },
     {
       target: "darwin-arm64" as const,
@@ -97,12 +102,14 @@ describe("installer dependency pins", () => {
         "warp/wgcf",
         "warp/LICENSE.wireproxy",
         "warp/LICENSE.wgcf",
+        "warp/usque",
+        "warp/LICENSE.usque",
         "tor/tor",
         "tor/geoip",
         "impersonate/curl-impersonate",
         "impersonate/LICENSE",
       ],
-      executables: ["warp/wireproxy", "warp/wgcf", "tor/tor", "impersonate/curl-impersonate"],
+      executables: ["warp/wireproxy", "warp/wgcf", "warp/usque", "tor/tor", "impersonate/curl-impersonate"],
     },
   ])("$target expects the staged layout and executable list", ({ target, files, executables }) => {
     const expectations = installerDepsExpectations(target)
@@ -113,9 +120,15 @@ describe("installer dependency pins", () => {
     expect(expectations.find((item) => item.file === "warp/LICENSE.wgcf")?.sha256).toBe(
       DEPENDENCY_LICENSES.wgcf.sha256,
     )
+    expect(expectations.find((item) => item.file === "warp/LICENSE.usque")?.sha256).toBe(
+      DEPENDENCY_LICENSES.usque.sha256,
+    )
     expect(expectations.find((item) => item.file === `warp/${installerDepsPins(target).wgcf.binary}`)?.sha256).toBe(
       installerDepsPins(target).wgcf.sha256,
     )
+    expect(expectations.find((item) => item.file === `warp/${installerDepsPins(target).usque.binary}`)).toMatchObject({
+      nonEmpty: true,
+    })
     expect(
       expectations.find((item) => item.file === `impersonate/${installerDepsPins(target).impersonate.binary}`),
     ).toMatchObject({ nonEmpty: true })

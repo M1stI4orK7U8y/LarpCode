@@ -454,6 +454,10 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
             mode: Argument.Literals("mode", ["direct", "warp", "tor"]).pipe(
               Argument.withDescription("Egress mode: direct, warp, or tor"),
             ),
+            protocol: Flag.Literals("protocol", ["masque", "wireguard"]).pipe(
+              Flag.withDescription("WARP protocol for warp mode: masque (default) or wireguard"),
+              Flag.optional,
+            ),
           },
         }),
         Spec.make("setup", {

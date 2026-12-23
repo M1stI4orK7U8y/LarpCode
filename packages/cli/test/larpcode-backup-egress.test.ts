@@ -87,6 +87,10 @@ describe("CLI missing-dependency notices", () => {
     expect(warp).toContain("larpcode egress setup")
     expect(warp).toContain("larpcode egress mode direct")
 
+    const masque = dependencyNoticeText({ mode: "warp", protocol: "masque", step: "dependency", error: "usque was not found" })
+    expect(masque).toContain("Network dependency: Cloudflare WARP needs usque.")
+    expect(masque).toContain("larpcode egress setup")
+
     const tor = dependencyNoticeText({ mode: "tor", error: "Tor binary was not found (bundled, managed, or PATH)" })
     expect(tor).toContain("Network dependency: Tor needs Tor.")
     expect(tor).toContain("install it")
@@ -275,7 +279,7 @@ describe("CLI backup commands", () => {
       ok: boolean
       server: null
       state: null
-      settings: { mode: string; source: string; path: string }
+      settings: { mode: string; source: string; protocol: string; protocolSource: string; path: string }
       dependencies: Array<{ id: string }>
     }
     expect(body.ok).toBe(true)
@@ -283,6 +287,139 @@ describe("CLI backup commands", () => {
     expect(body.state).toBeNull()
     expect(body.settings.mode).toBe("direct")
     expect(body.settings.source).toBe("default")
-    expect(body.dependencies.map((dependency) => dependency.id)).toEqual(["wireproxy", "wgcf", "tor", "impersonate"])
+    expect(body.settings.protocol).toBe("masque")
+    expect(body.settings.protocolSource).toBe("default")
+    expect(body.dependencies.map((dependency) => dependency.id)).toEqual([
+      "wireproxy",
+      "wgcf",
+      "usque",
+      "tor",
+      "impersonate",
+    ])
+  })
+
+  test("egress mode persists the WARP protocol offline and rejects --protocol for non-warp modes", async () => {
+    const env = cleanEnv({ LARPCODE_WARP_PROTOCOL: undefined })
+    const invalid = await runCli(["egress", "mode", "direct", "--protocol", "masque"], env)
+    expect(invalid.exitCode).toBe(1)
+    expect(invalid.stderr).toContain("--protocol applies only to warp mode.")
+    expect(fs.existsSync(path.join(root, "data", "opencode", "larpcode-settings.json"))).toBe(false)
+
+    const wireguard = await runCli(["egress", "mode", "warp", "--protocol", "wireguard"], env)
+    expect(wireguard.exitCode).toBe(0)
+    expect(wireguard.stderr).toBe("")
+    expect(wireguard.stdout).toContain("mode           warp (file)")
+    expect(wireguard.stdout).toContain("protocol       wireguard")
+    expect(JSON.parse(fs.readFileSync(path.join(root, "data", "opencode", "larpcode-settings.json"), "utf8"))).toEqual({
+      egress: "warp",
+      forceTor: false,
+      warpProtocol: "wireguard",
+    })
+
+    const status = await runCli(["egress", "status", "--json"], env)
+    expect(status.exitCode).toBe(0)
+    const body = JSON.parse(status.stdout) as {
+      settings: { mode: string; source: string; protocol: string; protocolSource: string }
+    }
+    expect(body.settings).toMatchObject({
+      mode: "warp",
+      source: "file",
+      protocol: "wireguard",
+      protocolSource: "file",
+    })
+
+    const masque = await runCli(["egress", "mode", "warp", "--protocol", "masque"], env)
+    expect(masque.exitCode).toBe(0)
+    expect(masque.stdout).toContain("protocol       masque")
+    expect(JSON.parse(fs.readFileSync(path.join(root, "data", "opencode", "larpcode-settings.json"), "utf8"))).toEqual({
+      egress: "warp",
+      forceTor: false,
+      warpProtocol: "masque",
+    })
+
+    const defaultProtocol = await runCli(["egress", "mode", "warp"], env)
+    expect(defaultProtocol.exitCode).toBe(0)
+    expect(defaultProtocol.stdout).toContain("protocol       masque")
+    expect(JSON.parse(fs.readFileSync(path.join(root, "data", "opencode", "larpcode-settings.json"), "utf8"))).toEqual({
+      egress: "warp",
+      forceTor: false,
+      warpProtocol: "masque",
+    })
+
+    const envOverride = await runCli(["egress", "mode", "warp"], cleanEnv({ LARPCODE_WARP_PROTOCOL: "wireguard" }))
+    expect(envOverride.exitCode).toBe(0)
+    expect(envOverride.stdout).toContain("protocol       wireguard")
+  })
+
+  test("egress mode posts --protocol to a running server and reports its protocol failure notice", async () => {
+    const state = {
+      requests: [] as Array<{ path: string; body: unknown }>,
+      response: {
+        ok: true,
+        egressState: { mode: "warp", phase: "ready", step: "trace", exitIp: "2a09:bac5:50c:1937::283:17" },
+      } as Record<string, unknown>,
+      status: 200,
+    }
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url)
+        if (url.pathname === "/api/info") {
+          return Response.json({ version: OPENCODE_VERSION, pid: process.pid, urls: [], paths: { tmp: "/tmp/opencode" } })
+        }
+        if (url.pathname === "/_larpcode/settings" && request.method === "POST") {
+          const body: unknown = await request.json().catch(() => undefined)
+          state.requests.push({ path: url.pathname, body })
+          return Response.json(state.response, { status: state.status })
+        }
+        if (url.pathname === "/_larpcode/egress/client") return Response.json({ ok: false }, { status: 404 })
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      const ok = await runCli([
+        "--server",
+        server.url.toString(),
+        "egress",
+        "mode",
+        "warp",
+        "--protocol",
+        "wireguard",
+      ])
+      expect(ok.exitCode).toBe(0)
+      expect(state.requests).toEqual([
+        { path: "/_larpcode/settings", body: { egress: "warp", warpProtocol: "wireguard" } },
+      ])
+      expect(ok.stdout).toContain("net:warp 2a09:bac5:50c:1937::283:17")
+
+      state.status = 500
+      state.response = {
+        ok: false,
+        error: "usque was not found (bundled, managed install, or PATH).",
+        egressState: {
+          mode: "warp",
+          phase: "failed",
+          step: "dependency",
+          error: "usque was not found (bundled, managed install, or PATH).",
+        },
+      }
+      const failed = await runCli([
+        "--server",
+        server.url.toString(),
+        "egress",
+        "mode",
+        "warp",
+        "--protocol",
+        "masque",
+      ])
+      expect(failed.exitCode).toBe(1)
+      expect(state.requests[1]).toEqual({
+        path: "/_larpcode/settings",
+        body: { egress: "warp", warpProtocol: "masque" },
+      })
+      expect(failed.stderr).toContain("Network dependency: Cloudflare WARP needs usque.")
+    } finally {
+      await server.stop(true)
+    }
   })
 })

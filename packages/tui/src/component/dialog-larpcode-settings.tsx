@@ -7,6 +7,7 @@ import {
   type LarpcodeEgressAction,
   type LarpcodeProfile,
   type LarpcodeSettingSource,
+  type LarpcodeWarpProtocol,
 } from "../context/larpcode"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
@@ -39,6 +40,9 @@ const sourceNote = (source: LarpcodeSettingSource | undefined) =>
 
 const egressName = (mode: LarpcodeEgress) =>
   mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : "Direct"
+
+const warpProtocolLabel = (protocol: LarpcodeWarpProtocol) =>
+  protocol === "wireguard" ? "WireGuard" : "MASQUE"
 
 const rotationModeLabel = (mode: string | undefined) =>
   mode === "warp" || mode === "tor" || mode === "direct" ? egressName(mode) : (mode ?? "egress")
@@ -104,6 +108,17 @@ export function DialogLarpcodeSettings() {
     if (!data) return []
     const result: Entry[] = []
     const missing = data.dependencies.filter((dependency) => !dependency.installed)
+    const mode = data.settings.egress
+    const protocol = data.settings.warpProtocol ?? "masque"
+    const requiredIds =
+      mode === "tor"
+        ? ["tor"]
+        : mode === "warp"
+          ? protocol === "wireguard"
+            ? ["wireproxy", "wgcf"]
+            : ["usque"]
+          : []
+    const requiredMissing = missing.filter((dependency) => requiredIds.includes(dependency.id))
 
     if (missing.length > 0) {
       result.push({
@@ -189,13 +204,29 @@ export function DialogLarpcodeSettings() {
         title: "Network",
         category: "Network",
         value: "egress",
-        description: `${egressName(data.settings.egress)}: ${egressScope(data.settings.egress)}${sourceNote(
-          data.sources.egress,
-        )}`,
+        description: `${egressName(data.settings.egress)}${
+          data.settings.egress === "warp" ? ` (${warpProtocolLabel(protocol)})` : ""
+        }: ${egressScope(data.settings.egress)}${sourceNote(data.sources.egress)}`,
         keywords: "network egress route direct warp tor proxy socks vpn ip",
         footer: egressName(data.settings.egress),
         choice: true,
       },
+      ...(data.settings.egress === "warp"
+        ? [
+            {
+              title: "WARP protocol",
+              category: "Network",
+              value: "warpProtocol",
+              description:
+                protocol === "masque"
+                  ? "MASQUE is the default and uses the usque HTTP/3 sidecar. If MASQUE exit IPs start hitting limits, try switching to WireGuard."
+                  : "WireGuard uses wireproxy with wgcf. Switch to MASQUE for the default usque HTTP/3 sidecar.",
+              keywords: "warp protocol masque wireguard usque quic http3 sidecar",
+              footer: warpProtocolLabel(protocol),
+              choice: true,
+            } satisfies Entry,
+          ]
+        : []),
       {
         title: "Network status",
         category: "Network",
@@ -208,22 +239,25 @@ export function DialogLarpcodeSettings() {
     )
 
     if (data.settings.egress !== "direct") {
-      const mode = data.settings.egress
       const state = data.egressState
-      const missingDependencies = missing.length > 0
+      const missingDependencies = requiredMissing.length > 0
       result.push(
         {
           title: missingDependencies
             ? "Install network dependencies"
             : mode === "warp"
-              ? "Set up Cloudflare WARP"
+              ? `Set up Cloudflare WARP (${warpProtocolLabel(protocol)})`
               : "Set up Tor",
           category: "Network",
           value: "egressSetup",
           description: missingDependencies
-            ? "Download and verify the pinned network dependencies, then start the selected tunnel."
-            : "Start the selected tunnel again and verify it is ready.",
-          keywords: "setup install retry network tunnel dependencies",
+            ? `Download and verify the pinned ${requiredMissing
+                .map((dependency) => dependency.name)
+                .join(", ")}, then start the selected tunnel.`
+            : `Start the selected ${
+                mode === "warp" ? `WARP (${warpProtocolLabel(protocol)})` : "Tor"
+              } tunnel again and verify it is ready.`,
+          keywords: "setup install retry network tunnel dependencies masque wireguard usque",
           footer: "run",
           open: true,
         },
@@ -262,7 +296,6 @@ export function DialogLarpcodeSettings() {
       )
     }
 
-    const mode = data.settings.egress
     result.push(
       {
         title: "Auto-rotate",
@@ -390,6 +423,16 @@ export function DialogLarpcodeSettings() {
           current.settings.egress === "direct" ? "warp" : current.settings.egress === "warp" ? "tor" : "direct"
         try {
           await larpcode.update({ egress: next })
+        } catch (error) {
+          await larpcode.refresh()
+          throw error
+        }
+        return
+      }
+      if (value === "warpProtocol") {
+        const next = (current.settings.warpProtocol ?? "masque") === "masque" ? "wireguard" : "masque"
+        try {
+          await larpcode.update({ warpProtocol: next })
         } catch (error) {
           await larpcode.refresh()
           throw error

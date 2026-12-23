@@ -13,7 +13,7 @@ The route is chosen in **Settings → Network** or with
 
 - **The server owns the tunnel.** The LarpCode server/sidecar's
   `EgressService` is the only component that starts, stops, tests, and rotates
-  `wireproxy` (WARP) or `tor` (Tor). It runs them under a hidden supervisor
+  `usque`/`wireproxy` (WARP) or `tor` (Tor). It runs them under a hidden supervisor
   process (`larpcode --egress-supervisor=<base64url JSON>`) that watches the
   parent and kills the child when the server disappears. No detached tunnel
   daemons are left behind, and LarpCode never sets `HTTP_PROXY`,
@@ -72,9 +72,12 @@ Transport details:
 - **Direct** passes requests through to the normal connection. A user's own
   proxy environment applies here; curl-impersonate leaves its environment
   proxy behavior alone in Direct.
-- **WARP** uses wireproxy's authenticated loopback HTTP CONNECT listener for
+- **WARP** uses an authenticated loopback HTTP CONNECT listener for
   native/Bun requests and passes the same HTTP proxy to curl-impersonate with
-  `-x`.
+  `-x`. MASQUE (the default) runs `usque l4-http-proxy`; WireGuard runs
+  `wireproxy` and also exposes a loopback SOCKS5 listener. MASQUE is
+  CONNECT-only. There is no silent protocol fallback between MASQUE and
+  WireGuard; a failed WARP tunnel fails closed.
 - **Tor** uses the ephemeral loopback SOCKS5 listener (`socks5://` for Bun,
   `socks5h://` for curl-impersonate) for `opencode.ai` hosts only. Kilo Free
   and BYOK provider requests are direct under Tor and are never rotated by the
@@ -85,7 +88,21 @@ Transport details:
 A tunnel is only `ready` after it is actually proven to carry traffic from
 LarpCode's chosen exit, not merely after a process starts.
 
-- **WARP** (`packages/util/src/larpcode-warp.ts`):
+- **WARP (MASQUE, default)** (`packages/util/src/larpcode-masque.ts`):
+  1. `usque register --accept-tos --config <dir>/usque-config.json` creates an
+     app-scoped identity. Registration uses the same 15-minute rate-limit
+     backoff (`registration-backoff.json`) and reuses
+     `usque-config.last-good.json` when available.
+  2. The supervised `usque l4-http-proxy --config <dir>/usque-config.json
+     --bind 127.0.0.1 --port <random> --username <random> --password <random>`
+     process exposes a TCP-only HTTP CONNECT listener on loopback. The config
+     and credentials are app-scoped and never touch system `warp-cli`.
+  3. Readiness waits for `L4 HTTP proxy listening on` in the log and requires
+     an authenticated HTTPS request through the proxy to
+     `https://www.cloudflare.com/cdn-cgi/trace` reporting `warp=on` and an exit
+     `ip=`, retrying transient trace failures for up to 10 seconds. Failures
+     move the state to `failed`; there is no Tor or Direct fallback.
+- **WARP (WireGuard)** (`packages/util/src/larpcode-warp.ts`):
   1. `wgcf register --accept-tos --config <dir>/wgcf-account.toml` creates the
      identity, then `wgcf generate --config ... --profile ... --keepalive 15`
      writes the WireGuard profile. The profile is tuned with `MTU = 1280`,
@@ -147,7 +164,19 @@ service uses owner `desktop`; other servers use `cli-<pid>` unless
 - `wireproxy.pid` — JSON record with supervisor/child PIDs, kind, command, and
   config path; used for safe stale-PID cleanup (only kills a process whose
   command line matches `wireproxy`/`tor` and this config path).
-- `wireproxy.log` — capped child stdout/stderr.
+- `wireproxy.log` - capped child stdout/stderr.
+- `usque-config.json`, `usque-config.last-good.json` - app-scoped MASQUE
+  identity and last verified fallback config (JSON, mode `0600`).
+- `usque.pid`, `usque.log` - supervisor/child PID record and capped log for
+  the MASQUE proxy.
+
+MASQUE rotation registers a fresh `usque` identity into temporary files before
+stopping the live proxy, starts and verifies the new proxy, rejects the same or
+a burned IPv6 `/64`, retries within bounded limits, and restores the previous
+working config on failure. Free-limit tracking is per canonical IPv6 `/64`;
+burned identities are skipped until the daily reset (next UTC midnight + 65
+minutes). Switching protocols never falls back silently: choosing WireGuard or
+MASQUE explicitly restarts WARP with that protocol.
 
 Rotation stops the current tunnel, deletes the `wgcf` identity and profile,
 registers a fresh identity, regenerates the profile/config with new random
@@ -199,17 +228,19 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
 - Direct mode has no tunnel to rotate, but its rotation controls stay visible
   with a note explaining that. A rotation request in Direct fails with `mode`
   ("Direct mode has no tunnel to rotate.").
-- TUI **Reset usage limits** clears local usage counters and cooldowns and
-  rotates the selected WARP or Tor egress via
-  `POST /_larpcode/reset-limits?mode=rotate`; sessions and projects are kept. A
-  bare `POST /_larpcode/reset-limits` stays counters-only, and Direct mode
-  resets usage without showing a rotation warning.
+- TUI **Reset usage limits** clears local usage counters and cooldowns, clears
+  burned addresses and auto-rotate state, and rotates the selected WARP or Tor
+  egress via `POST /_larpcode/reset-limits?mode=rotate`; sessions and drafts
+  are kept. A bare `POST /_larpcode/reset-limits` stays counters-only, and
+  Direct mode resets usage without showing a rotation warning.
 
 ### History, burned IPs, watchdog, and TLS fallback
 
 - `<data>/egress/history.json` (atomic, mode `0600`) stores up to 100 rotation
-  records, 200 burned IPs, and 200 per-IP usage entries. Burned IPs expire after
-  24 hours; a `same_ip` rotation or a quota refusal burns the current exit IP.
+  records, 200 burned IPs, and 200 per-IP usage entries. Burned IPv6 `/64`
+  identities are skipped until the next UTC midnight + 65 minutes; burned IPv4
+  addresses expire after 24 hours. A `same_ip` rotation or a quota refusal
+  burns the current exit identity.
 - The in-memory snapshot keeps the last 50 rotations and 50 per-request log
   entries, plus per-IP request/token usage. Request log entries include host,
   route, reason, status, duration, provider/model IDs, and exit IP, never
@@ -237,45 +268,51 @@ Pinned versions live in `packages/util/src/larpcode-egress-manifest.ts`:
 
 | Dependency | Version | Source | Notes |
 | --- | --- | --- | --- |
-| `wireproxy` | 1.1.3 | `windtf/wireproxy` release `v1.1.3` | Windows x64, Linux x64/arm64, macOS x64/arm64; no Windows arm64 build (use Tor or Direct) |
-| `wgcf` | 2.3.1 | `ViRb3/wgcf` release `v2.3.1` | Windows x64/arm64, Linux x64/arm64, macOS x64/arm64 |
+| `usque` | 5.0.0 | `Diniboy1123/usque` release `v5.0.0` | WARP MASQUE (default) HTTP/3 sidecar; Windows x64, Linux x64/arm64, macOS x64/arm64; no Windows arm64 build (switch to WireGuard, Tor, or Direct) |
+| `wireproxy` | 1.1.3 | `windtf/wireproxy` release `v1.1.3` | WARP WireGuard HTTP/SOCKS proxy; Windows x64, Linux x64/arm64, macOS x64/arm64; no Windows arm64 build (use MASQUE, Tor, or Direct) |
+| `wgcf` | 2.3.1 | `ViRb3/wgcf` release `v2.3.1` | WARP WireGuard registration; Windows x64/arm64, Linux x64/arm64, macOS x64/arm64 |
 | `tor` | 16.0.1 | Tor Expert Bundle archive | Windows x86_64, Linux x86_64/aarch64, macOS x86_64/aarch64 |
 | `curl-impersonate` | 2.3.2 | `lexiforest/curl-impersonate` release `v2.3.2` | TLS-fingerprint transport for `opencode.ai`; `LARPCODE_CURL_IMPERSONATE` overrides or disables (`""`, `0`, `none`) |
 
 Resolution order for every dependency is:
 
-1. Environment override: `LARPCODE_WIREPROXY_BIN`, `LARPCODE_WGCF_BIN`,
-   `LARPCODE_TOR_BIN`, and `LARPCODE_CURL_IMPERSONATE`. A non-empty override
+1. Environment override: `LARPCODE_USQUE_BIN`, `LARPCODE_WIREPROXY_BIN`,
+   `LARPCODE_WGCF_BIN`, `LARPCODE_TOR_BIN`, and
+   `LARPCODE_CURL_IMPERSONATE`. A non-empty override
    that does not point at an existing file fails closed (no fallback to
    bundled, managed, or PATH copies). `LARPCODE_CURL_IMPERSONATE` also accepts
    `""`, `0`, or `none` to disable impersonation without fallback.
 2. Bundled `deps/` folder next to the executable or under the app's
    resources directory (installer/desktop layout: `deps/tor`,
-   `deps/impersonate`, and `deps/warp` with `wireproxy`, `wgcf`, and their
-   license files; `deps/wireproxy` and `deps/wgcf` are also accepted). The
+   `deps/impersonate`, and `deps/warp` with `usque`, `wireproxy`, `wgcf`, and
+   their license files; `deps/wireproxy` and `deps/wgcf` are also accepted). The
    Windows installer, desktop packages for supported targets, and standalone
    CLI build outputs bundle these from `installer/deps`; stage them with
    `script/fetch-installer-deps.ts --target=<target>`. Windows arm64 has no
-   wireproxy release and relies on runtime auto-install for Tor.
+   `usque` or `wireproxy` release; selecting WARP there suggests switching to
+   WireGuard (when available), Tor, or Direct.
 3. Managed user data: `<data>/deps/<id>/<version>/<binary>` with a
    `manifest.json` recording `id`, `version`, and `sha256`. A mismatched
    marker is ignored and re-downloaded.
 4. `PATH`.
 
 When a missing dependency has a pinned asset, LarpCode downloads it over HTTPS,
-verifies its SHA-256, extracts tar.gz archives safely in-process (rejecting
-absolute paths, traversal, links, devices, and duplicate entries), and
-installs it atomically under the managed user data directory with no admin
+verifies its SHA-256, extracts tar.gz and zip archives safely in-process
+(rejecting absolute paths, traversal, links, devices, and duplicate entries),
+and installs it atomically under the managed user data directory with no admin
 rights. If the download or checksum fails, the error includes the asset URL,
 expected SHA-256, managed destination, and the matching environment override
-for manual installation. Windows arm64 has no `wireproxy` release; selecting
-WARP there reports that WARP is unavailable and suggests Tor or Direct.
+for manual installation. Windows arm64 has no `usque` release; selecting
+MASQUE there reports that MASQUE is unavailable and suggests switching the
+WARP protocol to WireGuard, Tor, or Direct. Protocol-specific dependencies are
+installed on demand: `usque` for MASQUE, `wireproxy` + `wgcf` for WireGuard,
+and `tor` for Tor.
 
 ## CLI, server API, and desktop IPC
 
 ```text
 larpcode egress status [--json]   # selected mode, live state, exit IP, dependencies
-larpcode egress mode <direct|warp|tor>
+larpcode egress mode <direct|warp|tor> [--protocol masque|wireguard]
 larpcode egress setup             # install missing deps; start the selected tunnel
 larpcode egress test              # probe the selected tunnel and report exit IP
 larpcode egress rotate            # rotate exit identity (cap applies)
@@ -287,9 +324,12 @@ larpcode doctor                   # server, data dir, database, deps, proxy env,
 
 `larpcode egress mode` writes `larpcode-settings.json` when no server is
 running, or posts the change to a running server (which applies it
-immediately). `setup`, `test`, `rotate`, and `stop` require a reachable server.
-`stop` keeps the selected mode saved; requests fail closed until you start the
-tunnel again or switch to Direct.
+immediately). `--protocol` applies to `warp` mode, persists `warpProtocol`
+(default `masque`; `wireguard` remains selectable for rollback), and restarts
+an active WARP tunnel with the newly selected protocol. `setup`, `test`,
+`rotate`, and `stop` require a reachable server. `stop` keeps the selected mode
+saved; requests fail closed until you start the tunnel again or switch to
+Direct.
 
 Server endpoints (same authentication as the rest of `/_larpcode/*`; the
 client descriptor additionally requires a loopback request):
@@ -315,14 +355,20 @@ renderer.
 
 Settings are read from `larpcode-settings.json` in the LarpCode data directory
 with environment overrides: `LARPCODE_EGRESS`, legacy `LARPCODE_FORCE_TOR`
-(`true` → Tor, `false` → WARP), `LARPCODE_AUTO_ROTATE`,
+(`true` → Tor, `false` → WARP), `LARPCODE_WARP_PROTOCOL` (`masque` by
+default, or `wireguard`), `LARPCODE_AUTO_ROTATE`,
 `LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`, `LARPCODE_RESUME_AFTER_ROTATION`, and
 `LARPCODE_EGRESS_IDENTITY`. The UI uses the exact copy:
 
 - Direct: “No tunnel. Uses your normal connection.”
 - WARP: “All LarpCode requests use WARP. Other apps are not affected. Stops
   when LarpCode closes.”
-- Tor: “Only opencode.ai requests use Tor. Other LarpCode traffic is direct.”
+- Tor: "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
+
+The **WARP protocol** selector defaults to MASQUE and keeps WireGuard available
+for rollback. If MASQUE exit IPs start getting limited, the UI and service
+errors tell you to try switching the WARP protocol to WireGuard. The switch is
+explicit; LarpCode never silently falls back between protocols or to Tor.
 
 Encrypted backups (`larpcode backup export|restore` or **Settings → Backup**)
 include LarpCode settings, Auto JB sets, and local drop-in files. They never
@@ -378,25 +424,35 @@ routed by LarpCode.
 
 ### Common fixes
 
-- **“WARP/Tor is not ready”** — open **Settings → Network** or run
+- **MASQUE exit IPs start getting limited** - free-limit tracking is per
+  canonical IPv6 `/64`, and MASQUE registration can land on an identity that
+  is already burned. Open **Settings → Network**, switch **WARP protocol** to
+  **WireGuard**, or run `larpcode egress mode warp --protocol wireguard`.
+  LarpCode never falls back to Tor automatically; an explicit switch to Tor or
+  Direct remains available.
+- **"WARP/Tor is not ready"** - open **Settings → Network** or run
   `larpcode egress setup`; inspect `larpcode egress status` for the failing
   step (`dependency`, `register`, `generate`, `config-test`, `start`, `ready`,
   `trace`, `bootstrap`, `proof`). Use `larpcode egress test` after the server
   is up, or switch to Direct.
-- **Downloads fail** — the exact URL, SHA-256, managed path, and env override
+- **Downloads fail** - the exact URL, SHA-256, managed path, and env override
   are in the error and `[deps]`/`[warp]` log lines. Download the file manually,
   place the binary under `<data>/deps/<id>/<version>/`, or set
-  `LARPCODE_WIREPROXY_BIN` / `LARPCODE_WGCF_BIN` / `LARPCODE_TOR_BIN`.
+  `LARPCODE_USQUE_BIN` / `LARPCODE_WIREPROXY_BIN` / `LARPCODE_WGCF_BIN` /
+  `LARPCODE_TOR_BIN`.
 - **`same_ip` after rotation** — Cloudflare WARP can assign the same exit IP
   to a new registration, and Tor can pick the same circuit; LarpCode reports
   `same_ip` instead of pretending the IP changed, burns the old IP for the
   history view, and records the attempt. Try again later (subject to the hourly
   cap), or use Tor/Direct.
-- **WARP registration is rate limited (HTTP 429)** — LarpCode backs off for 15
+- **WARP registration is rate limited (HTTP 429)** - LarpCode backs off for 15
   minutes (`registration-backoff.json`) and reuses the cached
-  `wgcf-profile.last-good.conf` when available; if no cached profile exists,
-  setup reports the retry delay. Set `LARPCODE_WARP_ENDPOINTS` to a comma list
-  of `host:port` endpoints to rotate through a different pool.
+  `usque-config.last-good.json` (MASQUE) or `wgcf-profile.last-good.conf`
+  (WireGuard) when available; if no cached profile exists, setup reports the
+  retry delay. For WireGuard, set `LARPCODE_WARP_ENDPOINTS` to a comma list of
+  `host:port` endpoints to rotate through a different pool. If MASQUE
+  registration is being rate limited, try switching the WARP protocol to
+  WireGuard.
 - **Tunnel failed with step `watchdog`** — the 15-second health check could no
   longer prove the tunnel. Requests fail closed; open **Settings → Network**,
   run setup/test, or switch to Direct.
@@ -406,7 +462,7 @@ routed by LarpCode.
 - **Stale tunnel processes** — `larpcode doctor` reports live/stale PIDs. The
   next server start removes stale LarpCode-owned tunnel PIDs only after
   verifying the child command line matches the LarpCode config path; it never
-  kills unrelated `wireproxy` or `tor` processes.
+  kills unrelated `usque`, `wireproxy`, or `tor` processes.
 - **`NO_PROXY` hosts stay direct by design** — entries in `NO_PROXY` (for
   example a corporate host) always bypass WARP and Tor. Loopback, LAN, and
   private addresses also stay direct so local servers and tools keep working.

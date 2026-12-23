@@ -7,12 +7,12 @@
 //   installer/app/electron/electron.exe
 //   installer/app/desktop-pkg/{package.json,out,resources,node_modules}
 //   installer/app/shortcuts/{LarpCode.vbs,larpcode.cmd}
-//   installer/deps/warp/{wireproxy.exe,wgcf.exe,LICENSE.wireproxy,LICENSE.wgcf}
+//   installer/deps/warp/{wireproxy.exe,wgcf.exe,usque.exe,LICENSE.wireproxy,LICENSE.wgcf,LICENSE.usque}
 //   installer/deps/tor/{tor.exe,geoip,geoip6}
 //   installer/deps/impersonate/{curl-impersonate.exe,LICENSE}
 //   installer/deps/electron/electron.exe (or a node_modules fallback)
 //
-// Tor, curl-impersonate, wireproxy, wgcf, and Electron are third-party
+// Tor, curl-impersonate, wireproxy, wgcf, usque, and Electron are third-party
 // binaries and are never committed. The release workflow downloads them into
 // installer/deps before this runs (script/fetch-installer-deps.ts and
 // script/fetch-electron.ts).
@@ -52,8 +52,10 @@ for (const required of ["packages/desktop/out/main/index.js", "packages/desktop/
 const deps: Array<[string, string]> = [
   ["installer/deps/warp/wireproxy.exe", "wireproxy.exe"],
   ["installer/deps/warp/wgcf.exe", "wgcf.exe"],
+  ["installer/deps/warp/usque.exe", "usque.exe"],
   ["installer/deps/warp/LICENSE.wireproxy", "wireproxy LICENSE"],
   ["installer/deps/warp/LICENSE.wgcf", "wgcf LICENSE"],
+  ["installer/deps/warp/LICENSE.usque", "usque LICENSE"],
   ["installer/deps/tor/tor.exe", "tor.exe"],
   ["installer/deps/tor/geoip", "geoip"],
   ["installer/deps/impersonate/curl-impersonate.exe", "curl-impersonate.exe"],

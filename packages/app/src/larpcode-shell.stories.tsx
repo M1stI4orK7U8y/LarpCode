@@ -130,6 +130,7 @@ let rotationSettings = {
   autoRotateMaxPerHour: 30,
   resumeAfterRotation: true,
   egressIdentity: false,
+  warpProtocol: "masque" as "masque" | "wireguard",
 }
 let resetResult: unknown = {
   ok: true,
@@ -150,6 +151,8 @@ globalThis.fetch = Object.assign(
         if (typeof body.autoRotateMaxPerHour === "number") rotationSettings.autoRotateMaxPerHour = body.autoRotateMaxPerHour
         if (typeof body.resumeAfterRotation === "boolean") rotationSettings.resumeAfterRotation = body.resumeAfterRotation
         if (typeof body.egressIdentity === "boolean") rotationSettings.egressIdentity = body.egressIdentity
+        if (body.warpProtocol === "masque" || body.warpProtocol === "wireguard")
+          rotationSettings.warpProtocol = body.warpProtocol
         if (body.egress === "direct" || body.egress === "warp" || body.egress === "tor") egress = EGRESS[body.egress]
       }
       return new Response(

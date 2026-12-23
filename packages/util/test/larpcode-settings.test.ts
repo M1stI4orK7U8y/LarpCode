@@ -8,6 +8,7 @@ const envKeys = [
   "XDG_DATA_HOME",
   "LARPCODE_EGRESS",
   "LARPCODE_FORCE_TOR",
+  "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
 ] as const
@@ -52,12 +53,18 @@ describe("LarpCode settings", () => {
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
+      warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
     })
-    expect(settings.sources()).toEqual({ autoRotate: "default", forceTor: "default", egress: "default" })
+    expect(settings.sources()).toEqual({
+      autoRotate: "default",
+      forceTor: "default",
+      egress: "default",
+      warpProtocol: "default",
+    })
   })
 
   test("ignores a legacy fallback key on read and drops it on the next write", () => {
@@ -119,6 +126,7 @@ describe("LarpCode settings", () => {
     writeSettings({
       egress: "bogus",
       forceTor: "yes",
+      warpProtocol: "bogus",
       autoRotate: "yes",
       autoRotateMaxPerHour: 0,
     })
@@ -127,18 +135,25 @@ describe("LarpCode settings", () => {
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
+      warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
     })
-    expect(settings.sources()).toEqual({ autoRotate: "default", forceTor: "default", egress: "default" })
+    expect(settings.sources()).toEqual({
+      autoRotate: "default",
+      forceTor: "default",
+      egress: "default",
+      warpProtocol: "default",
+    })
 
     settings.set({ autoRotate: true })
     expect(readSettings()).toEqual({ autoRotate: true })
 
     process.env.LARPCODE_EGRESS = "bogus"
     process.env.LARPCODE_FORCE_TOR = "maybe"
+    process.env.LARPCODE_WARP_PROTOCOL = "bogus"
     process.env.LARPCODE_AUTO_ROTATE = "sometimes"
     process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "not-a-number"
     expect(settings.resolved()).toEqual({
@@ -146,11 +161,29 @@ describe("LarpCode settings", () => {
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
+      warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
     })
+  })
+
+  test("persists and validates warpProtocol with MASQUE as the default", () => {
+    expect(settings.resolved().warpProtocol).toBe("masque")
+    expect(settings.sources().warpProtocol).toBe("default")
+    expect(() => settings.set({ warpProtocol: "quic" as "masque" })).toThrow(
+      "warpProtocol must be wireguard or masque",
+    )
+    expect(settings.set({ warpProtocol: "wireguard" })).toMatchObject({ warpProtocol: "wireguard" })
+    expect(readSettings()).toEqual({ warpProtocol: "wireguard" })
+    expect(settings.sources().warpProtocol).toBe("file")
+    expect(settings.set({ warpProtocol: "masque" })).toMatchObject({ warpProtocol: "masque" })
+    expect(readSettings()).toEqual({ warpProtocol: "masque" })
+
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    expect(settings.resolved().warpProtocol).toBe("wireguard")
+    expect(settings.sources().warpProtocol).toBe("env")
   })
 
   test("rejects invalid writes and persists valid values with the cap floored", () => {

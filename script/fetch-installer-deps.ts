@@ -1,16 +1,16 @@
 #!/usr/bin/env bun
 // Downloads the third-party binaries the installer/desktop packages and
 // standalone CLI builds bundle: Tor, curl-impersonate, and the app-scoped
-// WARP helpers (wireproxy + wgcf) with their license files.
+// WARP helpers (wireproxy + wgcf + usque) with their license files.
 //
 // Usage:
 //   bun run script/fetch-installer-deps.ts [--target=<target>]
 //
 // Targets: windows-x64 (default), linux-x64, linux-arm64, darwin-x64,
 // darwin-arm64. Each target stages the same layout under installer/deps with
-// target-specific binaries (Tor, curl-impersonate, wireproxy, wgcf, geoip, and
-// licenses). LARPCODE_INSTALLER_DEPS_TARGET is an equivalent environment
-// override.
+// target-specific binaries (Tor, curl-impersonate, wireproxy, wgcf, usque,
+// geoip, and licenses). LARPCODE_INSTALLER_DEPS_TARGET is an equivalent
+// environment override.
 //
 // Optional overrides:
 //   TOR_EXPERT_URL              URL of a Tor Expert Bundle .tar.gz
@@ -35,6 +35,7 @@ import {
   verifyInstallerDeps,
   type InstallerDepsTarget,
 } from "../packages/util/src/larpcode-installer-deps"
+import { extractZip } from "../packages/util/src/larpcode-deps-install"
 
 const root = path.resolve(import.meta.dir, "..")
 process.chdir(root)
@@ -52,7 +53,7 @@ function targetArg() {
 const target: InstallerDepsTarget = parseInstallerDepsTarget(targetArg())
 const isWindows = target === "windows-x64"
 const pins = installerDepsPins(target)
-const { wireproxy, wgcf, tor, impersonate, licenses } = pins
+const { wireproxy, wgcf, usque, tor, impersonate, licenses } = pins
 
 // dist.torproject.org only keeps the current stable release, so a pinned
 // version disappears as soon as Tor ships an update. The package archive keeps
@@ -99,8 +100,16 @@ async function find(dir: string, match: (name: string) => boolean): Promise<stri
 
 async function extract(archive: string, into: string) {
   await mkdir(into, { recursive: true })
-  if (archive.endsWith(".zip")) await $`tar -xf ${archive} -C ${into}`
-  else await $`tar -xzf ${archive} -C ${into}`
+  if (archive.endsWith(".zip")) {
+    const entries = extractZip(Buffer.from(await Bun.file(archive).arrayBuffer()))
+    for (const entry of entries) {
+      const target = path.join(into, ...entry.path.split("/"))
+      await mkdir(path.dirname(target), { recursive: true })
+      await Bun.write(target, entry.data)
+    }
+  } else {
+    await $`tar -xzf ${archive} -C ${into}`
+  }
 }
 
 async function exists(target: string) {
@@ -157,15 +166,21 @@ await mkdir("installer/deps/impersonate", { recursive: true })
 await cp(curlExe, path.join("installer/deps/impersonate", impersonate.binary))
 await cp(license, "installer/deps/impersonate/LICENSE")
 
-// App-scoped WARP helpers: wireproxy (tar.gz archive) + wgcf (single binary),
-// with the upstream license files fetched from the pinned release tags.
+// App-scoped WARP helpers: wireproxy (tar.gz archive) + wgcf (single binary) +
+// usque (zip archive), with the upstream license files fetched from the pinned
+// release tags.
 const wireproxyArchive = await download(wireproxy.url, "wireproxy.tar.gz", wireproxy.sha256)
 await extract(wireproxyArchive, path.join(work, "wireproxy"))
 const wireproxyExe = await find(path.join(work, "wireproxy"), (name) => name === wireproxy.binary)
 if (!wireproxyExe) throw new Error(`${wireproxy.binary} not found in ${wireproxy.url}`)
 const wgcfExe = await download(wgcf.url, "wgcf.bin", wgcf.sha256)
+const usqueArchive = await download(usque.url, "usque.zip", usque.sha256)
+await extract(usqueArchive, path.join(work, "usque"))
+const usqueExe = await find(path.join(work, "usque"), (name) => name === usque.binary)
+if (!usqueExe) throw new Error(`${usque.binary} not found in ${usque.url}`)
 const wireproxyLicense = await download(licenses.wireproxy.url, "wireproxy.LICENSE", licenses.wireproxy.sha256)
 const wgcfLicense = await download(licenses.wgcf.url, "wgcf.LICENSE", licenses.wgcf.sha256)
+const usqueLicense = await download(licenses.usque.url, "usque.LICENSE", licenses.usque.sha256)
 
 await rm("installer/deps/warp", { recursive: true, force: true })
 await mkdir("installer/deps/warp", { recursive: true })
@@ -173,6 +188,8 @@ await cp(wireproxyExe, path.join("installer/deps/warp", wireproxy.binary))
 await cp(wireproxyLicense, "installer/deps/warp/LICENSE.wireproxy")
 await cp(wgcfExe, path.join("installer/deps/warp", wgcf.binary))
 await cp(wgcfLicense, "installer/deps/warp/LICENSE.wgcf")
+await cp(usqueExe, path.join("installer/deps/warp", usque.binary))
+await cp(usqueLicense, "installer/deps/warp/LICENSE.usque")
 for (const file of installerDepsExecutables(target)) await makeExecutable(path.join("installer/deps", file))
 
 const problems = await verifyInstallerDeps("installer/deps", installerDepsExpectations(target))

@@ -4,13 +4,13 @@
 // notification body.
 
 const DEPENDENCY_ERROR_PATTERNS = [
-  /missing (?:warp )?dependenc/i,
-  /\b(?:wireproxy|wgcf|tor)(?: binary)? was not found\b/i,
+  /missing (?:warp )?(?:masque )?dependenc/i,
+  /\b(?:wireproxy|wgcf|usque|tor)(?: binary)? was not found\b/i,
   /was not found \(bundled/i,
   /not found \(bundled, managed/i,
-  /could not install (?:wireproxy|wgcf|tor|tor expert bundle)/i,
-  /no (?:wireproxy|wgcf|tor) build is available/i,
-  /(?:warp|tor) is not available (?:on|for) /i,
+  /could not install (?:wireproxy|wgcf|usque|tor|tor expert bundle)/i,
+  /no (?:wireproxy|wgcf|usque|tor) build is available/i,
+  /(?:warp(?: masque)?|tor) is not available (?:on|for) /i,
 ]
 
 export type DependencyNotice = {
@@ -29,6 +29,7 @@ export function isDependencyFailure(step: string | undefined, error: string | un
 export function missingDependencyNames(step: string | undefined, error: string | undefined): string[] {
   const text = `${step ?? ""} ${error ?? ""}`.toLowerCase()
   const names: string[] = []
+  if (text.includes("usque")) names.push("usque")
   if (text.includes("wireproxy")) names.push("wireproxy")
   if (text.includes("wgcf")) names.push("wgcf")
   if (names.length > 0) return names
@@ -37,6 +38,7 @@ export function missingDependencyNames(step: string | undefined, error: string |
     const id = normalized.slice("install-".length)
     if (id) return [id]
   }
+  if (text.includes("masque")) return ["usque"]
   return ["wireproxy", "wgcf"]
 }
 
@@ -58,8 +60,11 @@ export function dependencyFailureNotice(input: {
       : `Cloudflare WARP cannot start because ${joinNames(names)} ${
           names.length === 1 ? "is" : "are"
         } missing.`
+  const masque = names.includes("usque")
   return {
     message,
-    hint: "Open Settings → Network and run setup, or switch to Direct. In a terminal, run `larpcode egress setup`.",
+    hint: masque
+      ? "Open Settings → Network and run setup, switch the WARP protocol to WireGuard, or switch to Direct. In a terminal, run `larpcode egress setup`."
+      : "Open Settings → Network and run setup, or switch to Direct. In a terminal, run `larpcode egress setup`.",
   }
 }

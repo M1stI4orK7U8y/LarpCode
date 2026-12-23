@@ -108,6 +108,7 @@ function render(report: Report, cliPath: string) {
     row("autoRotate", `${onOff(larpcode.settings.autoRotate)} (${larpcode.sources.autoRotate})`),
     row("autoRotateMaxPerHour", String(larpcode.settings.autoRotateMaxPerHour)),
     row("egress", `${larpcode.settings.egress} (${larpcode.sources.egress})`),
+    row("warpProtocol", `${larpcode.settings.warpProtocol} (${larpcode.sources.warpProtocol})`),
     row("forceTor", `${onOff(larpcode.settings.forceTor)} (legacy alias)`),
     row(
       "autoJb",
@@ -134,9 +135,11 @@ function render(report: Report, cliPath: string) {
         ),
       )
     }
+    if (state.mode === "warp") lines.push(row("protocol", larpcode.settings.warpProtocol))
     if (state.error) lines.push(row("error", state.error))
   } else {
     lines.push(row("state", `net:${larpcode.settings.egress}:local · no server`))
+    if (larpcode.settings.egress === "warp") lines.push(row("protocol", larpcode.settings.warpProtocol))
   }
 
   lines.push("", "DEPENDENCIES")
@@ -191,6 +194,7 @@ function environment(): Record<string, string> {
     LARPCODE_AUTO_ROTATE_MAX_PER_HOUR: process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR ?? "30 (default)",
     LARPCODE_FORCE_TOR: toggle("LARPCODE_FORCE_TOR", false),
     LARPCODE_EGRESS: process.env.LARPCODE_EGRESS ?? "(not set)",
+    LARPCODE_WARP_PROTOCOL: process.env.LARPCODE_WARP_PROTOCOL ?? "(default: masque)",
     LARPCODE_SPOOF_UNLIMITED: toggle("LARPCODE_SPOOF_UNLIMITED", false),
     LARPCODE_SPOOF_SESSION: toggle("LARPCODE_SPOOF_SESSION", true),
     LARPCODE_SPOOF_UA: toggle("LARPCODE_SPOOF_UA", true),

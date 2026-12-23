@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { EOL } from "node:os"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { errorMessage } from "../../../util/error"
@@ -18,6 +19,7 @@ const handler = Effect.fn("cli.egress.rotate")(function* () {
       body.outcome && typeof body.outcome === "object" ? (body.outcome as Record<string, unknown>) : undefined
     writeDependencyNotice({
       mode: state?.mode,
+      protocol: LarpcodeSettings.resolved().warpProtocol,
       step: state?.step ?? (typeof outcome?.step === "string" ? outcome.step : undefined),
       error:
         (typeof body.error === "string" ? body.error : undefined) ??

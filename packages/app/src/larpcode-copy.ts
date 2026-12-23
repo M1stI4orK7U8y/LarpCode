@@ -191,6 +191,16 @@ export const LARPCODE_COPY = {
   "settings.network.mode.tor": "Tor",
   "settings.network.mode.tor.label": "PATCHED",
   "settings.network.mode.tor.description": "Only opencode.ai requests use Tor. Other LarpCode traffic is direct.",
+  "settings.network.protocol.title": "WARP protocol",
+  "settings.network.protocol.masque": "MASQUE",
+  "settings.network.protocol.masque.label": "Default",
+  "settings.network.protocol.masque.description":
+    "Uses the usque HTTP/3 sidecar with app-scoped registration. No admin rights or system network changes.",
+  "settings.network.protocol.wireguard": "WireGuard",
+  "settings.network.protocol.wireguard.description":
+    "Uses wireproxy and wgcf. Select this if MASQUE exit IPs keep hitting limits.",
+  "settings.network.protocol.hint":
+    "MASQUE is the default. If MASQUE exit IPs start getting limited, try switching to WireGuard.",
   "settings.network.status.title": "Tunnel",
   "settings.network.status.direct": "Direct",
   "settings.network.status.starting": "WARP starting…",
@@ -244,11 +254,15 @@ export const LARPCODE_COPY = {
   "settings.network.action.rotateCircuit": "Rotate circuit",
   "settings.network.action.switchDirect": "Switch to Direct",
   "settings.network.action.switchTor": "Switch to Tor",
+  "settings.network.action.switchWireguard": "Switch to WireGuard",
+  "settings.network.action.switchMasque": "Switch to MASQUE",
   "settings.network.error.noServer": "Connect to a LarpCode server to change network settings.",
   "settings.network.error.load": "Couldn't load network status: {{error}}",
   "settings.network.error.action": "The action failed: {{error}}",
   "settings.network.error.malformed": "The server returned an invalid network state.",
   "settings.network.error.unknown": "Unknown error.",
+  "settings.network.masqueLimited":
+    "MASQUE exit IPs are hitting limits. Try switching the WARP protocol to WireGuard.",
   "settings.network.rotation.cap": "Up to {{max}} rotations per hour, shared across LarpCode.",
   "settings.network.rotation.title": "Automatic rotation",
   "settings.network.rotation.auto": "Rotate on opencode.ai limits",

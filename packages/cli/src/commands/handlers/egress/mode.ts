@@ -1,6 +1,6 @@
-import { inspect } from "@opencode/util/larpcode-dependencies"
+import { inspect, requiredDependencies } from "@opencode/util/larpcode-dependencies"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { EOL } from "node:os"
 import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
@@ -11,15 +11,24 @@ const handler = Effect.fn("cli.egress.mode")(function* (
   input: Runtime.Input<typeof Commands.commands.egress.commands.mode>,
 ) {
   const mode = input.mode
+  const protocolFlag = Option.getOrUndefined(input.protocol)
+  if (protocolFlag !== undefined && mode !== "warp") {
+    return yield* Effect.fail(new Error("--protocol applies only to warp mode."))
+  }
+  const protocol = protocolFlag ?? LarpcodeSettings.resolved().warpProtocol
+  const patch: LarpcodeSettings.Patch = {
+    egress: mode,
+    ...(protocolFlag !== undefined ? { warpProtocol: protocolFlag } : {}),
+  }
   const target = yield* discover()
 
   if (!target) {
-    LarpcodeSettings.set({ egress: mode })
+    LarpcodeSettings.set(patch)
     const lines = [`net:${mode}:local`, `  mode           ${mode} (file)`, "  server         not running"]
+    if (mode === "warp") lines.push(`  protocol       ${protocol}`)
     if (mode !== "direct") {
-      const dependencies = inspect().dependencies.filter((dependency) =>
-        mode === "tor" ? dependency.id === "tor" : dependency.id === "wireproxy" || dependency.id === "wgcf",
-      )
+      const required = requiredDependencies(mode, protocol)
+      const dependencies = inspect().dependencies.filter((dependency) => required.includes(dependency.id))
       const missing = dependencies.filter((dependency) => !dependency.installed)
       if (missing.length > 0) {
         lines.push(`  missing        ${missing.map((dependency) => dependency.name).join(", ")}`)
@@ -33,7 +42,7 @@ const handler = Effect.fn("cli.egress.mode")(function* (
   }
 
   const { status, body } = yield* attempt(() =>
-    fetchJson(target, "/_larpcode/settings", { method: "POST", body: { egress: mode }, timeoutMs: 300_000 }),
+    fetchJson(target, "/_larpcode/settings", { method: "POST", body: patch, timeoutMs: 300_000 }),
   )
   if (status === 400) return yield* Effect.fail(new Error(String(body.error ?? "The server rejected the egress mode.")))
   const state = isEgressState(body.egressState) ? body.egressState : undefined
@@ -44,6 +53,7 @@ const handler = Effect.fn("cli.egress.mode")(function* (
   if (body.ok !== true || state.phase === "failed") {
     writeDependencyNotice({
       mode,
+      protocol,
       step: state.step,
       error: typeof body.error === "string" ? body.error : state.error,
     })

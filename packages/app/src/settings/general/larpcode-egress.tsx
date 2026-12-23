@@ -96,11 +96,14 @@ type EgressBody = {
   probe?: unknown
 }
 
+type WarpProtocol = "masque" | "wireguard"
+
 type RotationSettings = {
   autoRotate: boolean
   autoRotateMaxPerHour: number
   resumeAfterRotation: boolean
   egressIdentity: boolean
+  warpProtocol: WarpProtocol
 }
 
 type SettingsBody = {
@@ -111,7 +114,7 @@ type SettingsBody = {
   settings?: Partial<RotationSettings>
 }
 
-const EGRESS_DEPENDENCIES = new Set(["wireproxy", "wgcf", "tor"])
+const EGRESS_DEPENDENCIES = new Set(["wireproxy", "wgcf", "usque", "tor"])
 
 function isPublicEgressState(value: unknown): value is PublicEgressState {
   if (!value || typeof value !== "object") return false
@@ -130,6 +133,10 @@ function messageOf(error: unknown): string {
 }
 
 function readRotationSettings(value: Partial<RotationSettings> | undefined, fallback?: RotationSettings): RotationSettings {
+  const protocol =
+    value?.warpProtocol === "wireguard" || value?.warpProtocol === "masque"
+      ? value.warpProtocol
+      : (fallback?.warpProtocol ?? "masque")
   return {
     autoRotate: typeof value?.autoRotate === "boolean" ? value.autoRotate : (fallback?.autoRotate ?? true),
     autoRotateMaxPerHour:
@@ -140,7 +147,14 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
         : (fallback?.resumeAfterRotation ?? true),
     egressIdentity:
       typeof value?.egressIdentity === "boolean" ? value.egressIdentity : (fallback?.egressIdentity ?? false),
+    warpProtocol: protocol,
   }
+}
+
+function requiredDependencyIds(mode: NetworkMode, protocol: WarpProtocol): readonly string[] {
+  if (mode === "tor") return ["tor"]
+  if (mode === "warp") return protocol === "masque" ? ["usque"] : ["wireproxy", "wgcf"]
+  return []
 }
 
 // First-class Network settings. The server owns the tunnel; this page chooses
@@ -331,8 +345,19 @@ export function SettingsNetwork() {
       // SAFETY: the settings route returns the saved settings payload.
       // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
       const body = (await response.json().catch(() => ({}))) as SettingsBody
-      if (!response.ok || body.ok !== true) throw new Error(body.error ?? `HTTP ${response.status}`)
+      if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
       if (body.settings) setPage("rotation", readRotationSettings(body.settings, page.rotation))
+      if (isPublicEgressState(body.egressState)) {
+        dispatch({ type: "observed", snapshot: body.egressState })
+        refreshExtras()
+      }
+      if (body.ok !== true) {
+        // Switching the WARP protocol restarts the tunnel. The setting is
+        // saved even when that restart fails; the observed failed state and
+        // protocol switch actions above carry the recovery guidance.
+        if (patch.warpProtocol !== undefined && body.settings && isPublicEgressState(body.egressState)) return
+        throw new Error(body.error ?? `HTTP ${response.status}`)
+      }
     } catch (error) {
       setPage("rotationError", t("settings.network.rotation.saveError", { error: messageOf(error) }))
     } finally {
@@ -604,8 +629,33 @@ export function SettingsNetwork() {
     ],
   )
 
-  const missingDependency = (mode: NetworkMode) =>
-    page.dependencies.some((item) => !item.installed && (mode === "tor" ? item.id === "tor" : item.id !== "tor"))
+  const protocols = createMemo(
+    (): readonly {
+      id: WarpProtocol
+      name: string
+      description: string
+      label?: string
+    }[] => [
+      {
+        id: "masque",
+        name: t("settings.network.protocol.masque"),
+        label: t("settings.network.protocol.masque.label"),
+        description: t("settings.network.protocol.masque.description"),
+      },
+      {
+        id: "wireguard",
+        name: t("settings.network.protocol.wireguard"),
+        description: t("settings.network.protocol.wireguard.description"),
+      },
+    ],
+  )
+
+  const warpProtocol = () => page.rotation?.warpProtocol ?? "masque"
+
+  const missingDependency = (mode: NetworkMode) => {
+    const required = requiredDependencyIds(mode, warpProtocol())
+    return page.dependencies.some((item) => !item.installed && required.includes(item.id))
+  }
 
   const formatTime = (value?: number) =>
     value === undefined
@@ -700,6 +750,49 @@ export function SettingsNetwork() {
           </div>
         </section>
 
+        <Show when={page.rotation}>
+          {(rotation) => (
+            <section class="settings-section" aria-label={t("settings.network.protocol.title")}>
+              <h3 class="settings-section-title">{t("settings.network.protocol.title")}</h3>
+              <div class="network-modes" role="radiogroup" aria-label={t("settings.network.protocol.title")}>
+                <For each={protocols()}>
+                  {(protocol) => {
+                    const active = () => (rotation().warpProtocol ?? "masque") === protocol.id
+                    return (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={active()}
+                        class="network-mode"
+                        data-active={active() ? "" : undefined}
+                        data-action={`settings-network-protocol-${protocol.id}`}
+                        disabled={page.rotationBusy || busy()}
+                        onClick={() => void updateRotation({ warpProtocol: protocol.id })}
+                      >
+                        <span class="network-mode-head">
+                          <span class="network-mode-heading">
+                            <Show when={protocol.label}>
+                              <span class="network-mode-label" data-tone="accent">
+                                {protocol.label}
+                              </span>
+                            </Show>
+                            <span class="network-mode-name">{protocol.name}</span>
+                          </span>
+                          <span class="network-mode-mark" aria-hidden="true" />
+                        </span>
+                        <span class="network-mode-description">{protocol.description}</span>
+                      </button>
+                    )
+                  }}
+                </For>
+              </div>
+              <p class="network-note" data-action="settings-network-protocol-hint">
+                {t("settings.network.protocol.hint")}
+              </p>
+            </section>
+          )}
+        </Show>
+
         <Show
           when={snapshot()}
           fallback={
@@ -788,6 +881,11 @@ export function SettingsNetwork() {
                       <p>{[current().step, current().error].filter(Boolean).join(": ")}</p>
                     </div>
                   </Show>
+                  <Show when={failed() && current().mode === "warp" && warpProtocol() === "masque"}>
+                    <p class="network-note" data-action="settings-network-masque-hint">
+                      {t("settings.network.masqueLimited")}
+                    </p>
+                  </Show>
                   <Show when={current().mode !== "direct"}>
                     <div class="network-actions">
                       <Show
@@ -843,6 +941,23 @@ export function SettingsNetwork() {
                         </Button>
                       </Show>
                       <Show when={failed()}>
+                        <Show when={current().mode === "warp"}>
+                          <Button
+                            variant="outline"
+                            size="small"
+                            disabled={page.rotationBusy || busy()}
+                            data-action="settings-network-switch-protocol"
+                            onClick={() =>
+                              void updateRotation({
+                                warpProtocol: warpProtocol() === "masque" ? "wireguard" : "masque",
+                              })
+                            }
+                          >
+                            {warpProtocol() === "masque"
+                              ? t("settings.network.action.switchWireguard")
+                              : t("settings.network.action.switchMasque")}
+                          </Button>
+                        </Show>
                         <Button
                           variant="ghost"
                           size="small"

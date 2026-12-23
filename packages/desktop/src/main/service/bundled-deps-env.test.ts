@@ -32,6 +32,7 @@ describe("bundled deps env", () => {
       `deps/impersonate/curl-impersonate${suffix}`,
       `deps/warp/wireproxy${suffix}`,
       `deps/warp/wgcf${suffix}`,
+      `deps/warp/usque${suffix}`,
       `deps/tor/tor${suffix}`,
     ])
 
@@ -39,6 +40,7 @@ describe("bundled deps env", () => {
       LARPCODE_CURL_IMPERSONATE: path.join(base, "deps", "impersonate", `curl-impersonate${suffix}`),
       LARPCODE_WIREPROXY_BIN: path.join(base, "deps", "warp", `wireproxy${suffix}`),
       LARPCODE_WGCF_BIN: path.join(base, "deps", "warp", `wgcf${suffix}`),
+      LARPCODE_USQUE_BIN: path.join(base, "deps", "warp", `usque${suffix}`),
       LARPCODE_TOR_BIN: path.join(base, "deps", "tor", `tor${suffix}`),
     })
   })
@@ -61,6 +63,7 @@ describe("bundled deps env", () => {
       "deps/impersonate/curl-impersonate.exe",
       "deps/warp/wireproxy.exe",
       "deps/warp/wgcf.exe",
+      "deps/warp/usque.exe",
       "deps/tor/tor.exe",
     ])
 
@@ -75,6 +78,7 @@ describe("bundled deps env", () => {
       ),
     ).toEqual({
       LARPCODE_WGCF_BIN: path.join(base, "deps", "warp", "wgcf.exe"),
+      LARPCODE_USQUE_BIN: path.join(base, "deps", "warp", "usque.exe"),
       LARPCODE_TOR_BIN: path.join(base, "deps", "tor", "tor.exe"),
     })
   })

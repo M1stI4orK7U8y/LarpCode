@@ -1,6 +1,7 @@
 import { OpenCode } from "@opencode/client"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
 import { dependencyFailureNotice, formatDependencyNotice } from "@opencode/util/larpcode-dependencies"
+import type { WarpProtocol } from "@opencode/util/larpcode-settings"
 import {
   rawFetch,
   type EgressMode,
@@ -139,6 +140,7 @@ export function renderState(state: PublicEgressState, server?: string): string {
 export type LocalReport = {
   readonly mode: EgressMode
   readonly source: string
+  readonly protocol?: WarpProtocol
   readonly settingsPath: string
   readonly dependencies: ReadonlyArray<{ readonly name: string; readonly installed: boolean; readonly detail: string }>
   readonly proxy?: string
@@ -176,6 +178,7 @@ export function renderLocal(report: LocalReport): string {
     row("server", "not running"),
     row("settings", report.settingsPath),
   ]
+  if (report.mode === "warp" && report.protocol) lines.push(row("protocol", report.protocol))
   if (report.proxy) lines.push(row("proxy", report.proxy))
   for (const dependency of report.dependencies) {
     lines.push(row(dependency.name, dependency.installed ? dependency.detail : `MISSING · ${dependency.detail}`))
@@ -189,13 +192,23 @@ export function write(text: string) {
 }
 
 /** Actionable notice for failures caused by a missing tunnel dependency. */
-export function dependencyNoticeText(input: { mode?: string; step?: string; error?: string }): string | undefined {
+export function dependencyNoticeText(input: {
+  mode?: string
+  protocol?: WarpProtocol
+  step?: string
+  error?: string
+}): string | undefined {
   const notice = dependencyFailureNotice(input)
   return notice ? formatDependencyNotice(notice) : undefined
 }
 
 /** Print the missing-dependency notice to stderr; returns true when one was printed. */
-export function writeDependencyNotice(input: { mode?: string; step?: string; error?: string }): boolean {
+export function writeDependencyNotice(input: {
+  mode?: string
+  protocol?: WarpProtocol
+  step?: string
+  error?: string
+}): boolean {
   const text = dependencyNoticeText(input)
   if (!text) return false
   process.stderr.write(text + EOL)

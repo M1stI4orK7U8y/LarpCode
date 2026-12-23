@@ -48,18 +48,20 @@ export type InstallerDepsPins = {
   readonly target: InstallerDepsTarget
   readonly wireproxy: EgressAsset
   readonly wgcf: EgressAsset
+  readonly usque: EgressAsset
   readonly tor: EgressAsset
   readonly impersonate: EgressAsset
   readonly licenses: {
     readonly wireproxy: DependencyLicense
     readonly wgcf: DependencyLicense
+    readonly usque: DependencyLicense
     readonly impersonate: DependencyLicense
   }
 }
 
 export function installerDepsPins(target: InstallerDepsTarget = DEFAULT_INSTALLER_DEPS_TARGET): InstallerDepsPins {
   const { platform, arch } = TARGETS[target]
-  const asset = (id: "wireproxy" | "wgcf" | "tor" | "impersonate") => {
+  const asset = (id: "wireproxy" | "wgcf" | "usque" | "tor" | "impersonate") => {
     const resolved = resolveAsset(id, platform, arch)
     if (!resolved) throw new Error(`${id} is not available for ${target}`)
     return resolved
@@ -68,11 +70,13 @@ export function installerDepsPins(target: InstallerDepsTarget = DEFAULT_INSTALLE
     target,
     wireproxy: asset("wireproxy"),
     wgcf: asset("wgcf"),
+    usque: asset("usque"),
     tor: asset("tor"),
     impersonate: asset("impersonate"),
     licenses: {
       wireproxy: DEPENDENCY_LICENSES.wireproxy,
       wgcf: DEPENDENCY_LICENSES.wgcf,
+      usque: DEPENDENCY_LICENSES.usque,
       impersonate: DEPENDENCY_LICENSES.impersonate,
     },
   }
@@ -96,6 +100,8 @@ export function installerDepsExpectations(
     },
     { file: "warp/LICENSE.wireproxy", sha256: pins.licenses.wireproxy.sha256 },
     { file: "warp/LICENSE.wgcf", sha256: pins.licenses.wgcf.sha256 },
+    { file: `warp/${pins.usque.binary}`, nonEmpty: true },
+    { file: "warp/LICENSE.usque", sha256: pins.licenses.usque.sha256 },
     { file: `tor/${pins.tor.binary}`, nonEmpty: true },
     { file: "tor/geoip", nonEmpty: true },
     { file: `impersonate/${pins.impersonate.binary}`, nonEmpty: true },
@@ -110,6 +116,7 @@ export function installerDepsExecutables(
   return [
     `warp/${pins.wireproxy.binary}`,
     `warp/${pins.wgcf.binary}`,
+    `warp/${pins.usque.binary}`,
     `tor/${pins.tor.binary}`,
     `impersonate/${pins.impersonate.binary}`,
   ]

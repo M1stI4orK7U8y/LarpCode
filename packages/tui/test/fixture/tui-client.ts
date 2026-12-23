@@ -174,8 +174,9 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
           autoRotateMaxPerHour: 30,
           forceTor: false,
           egress: "warp",
+          warpProtocol: "masque",
         },
-        sources: { autoRotate: "default", forceTor: "default", egress: "default" },
+        sources: { autoRotate: "default", forceTor: "default", egress: "default", warpProtocol: "default" },
         settingsPath: "/tmp/larpcode-settings.json",
         autoJb: {
           enabled: false,

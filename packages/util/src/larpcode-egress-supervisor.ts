@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { commandLineForPid, isPidAlive, killPid, sleep } from "./larpcode-egress-state.js"
 
-export type SupervisorKind = "warp" | "tor"
+export type SupervisorKind = "warp" | "masque" | "tor"
 
 export type SupervisorSpec = {
   readonly kind: SupervisorKind
@@ -91,7 +91,10 @@ export function commandMatchesLarpcode(record: PidRecord, marker: string): boole
   const cmd = commandLineForPid(record.childPid)
   if (!cmd) return false
   const lower = cmd.toLowerCase()
-  return (lower.includes("wireproxy") || /(^|[\\/\s])tor(\.exe)?(\s|$)/i.test(cmd)) && cmd.includes(record.configPath)
+  return (
+    (lower.includes("wireproxy") || lower.includes("usque") || /(^|[\\/\s])tor(\.exe)?(\s|$)/i.test(cmd)) &&
+    cmd.includes(record.configPath)
+  )
 }
 
 /**

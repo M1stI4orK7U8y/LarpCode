@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { gzipSync } from "node:zlib"
+import { gzipSync, deflateRawSync } from "node:zlib"
 import {
   allAssets,
   dependencyEnv,
@@ -12,11 +12,13 @@ import {
   missingAssetMessage,
   resolveAsset,
   TOR_VERSION,
+  USQUE_VERSION,
   WGCF_VERSION,
   WIREPROXY_VERSION,
 } from "../src/larpcode-egress-manifest.js"
 import {
   extractTarGz,
+  extractZip,
   installedAsset,
   installDependency,
   managedBinaryExists,
@@ -76,16 +78,77 @@ function sha256(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex")
 }
 
+type ZipInput = {
+  name: string
+  content?: string | Buffer
+  method?: 0 | 8 | 99
+  unixMode?: number
+  encrypted?: boolean
+}
+
+function buildZip(entries: ZipInput[]): Buffer {
+  const locals: Buffer[] = []
+  const central: Buffer[] = []
+  let offset = 0
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, "utf8")
+    const content = Buffer.isBuffer(entry.content)
+      ? entry.content
+      : Buffer.from(entry.content ?? "", "utf8")
+    const method = entry.method ?? 0
+    const body = method === 8 ? deflateRawSync(content) : content
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(entry.encrypted ? 1 : 0, 6)
+    local.writeUInt16LE(method, 8)
+    local.writeUInt32LE(body.length, 18)
+    local.writeUInt32LE(content.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    const localRecord = Buffer.concat([local, name, body])
+    locals.push(localRecord)
+
+    const centralHeader = Buffer.alloc(46)
+    centralHeader.writeUInt32LE(0x02014b50, 0)
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4)
+    centralHeader.writeUInt16LE(20, 6)
+    centralHeader.writeUInt16LE(entry.encrypted ? 1 : 0, 8)
+    centralHeader.writeUInt16LE(method, 10)
+    centralHeader.writeUInt32LE(body.length, 20)
+    centralHeader.writeUInt32LE(content.length, 24)
+    centralHeader.writeUInt16LE(name.length, 28)
+    centralHeader.writeUInt32LE(((entry.unixMode ?? 0o100644) << 16) >>> 0, 38)
+    centralHeader.writeUInt32LE(offset, 42)
+    central.push(Buffer.concat([centralHeader, name]))
+    offset += localRecord.length
+  }
+  const directory = Buffer.concat(central)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(directory.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, eocd])
+}
+
 describe("egress dependency manifest", () => {
   test("pins the expected versions and covers every supported platform/arch", () => {
-    expect({ wireproxy: WIREPROXY_VERSION, wgcf: WGCF_VERSION, tor: TOR_VERSION, impersonate: IMPERSONATE_VERSION }).toEqual({
+    expect({
+      wireproxy: WIREPROXY_VERSION,
+      wgcf: WGCF_VERSION,
+      usque: USQUE_VERSION,
+      tor: TOR_VERSION,
+      impersonate: IMPERSONATE_VERSION,
+    }).toEqual({
       wireproxy: "1.1.3",
       wgcf: "2.3.1",
+      usque: "5.0.0",
       tor: "16.0.1",
       impersonate: "2.3.2",
     })
     const assets = allAssets()
-    expect(assets.length).toBe(22)
+    expect(assets.length).toBe(27)
     for (const asset of assets) {
       expect(asset.url.startsWith("https://")).toBe(true)
       expect(asset.sha256).toMatch(/^[0-9a-f]{64}$/)
@@ -100,6 +163,18 @@ describe("egress dependency manifest", () => {
       binary: "wgcf",
       archive: "file",
       url: "https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_arm64",
+    })
+    expect(resolveAsset("usque", "win32", "x64")).toMatchObject({
+      version: "5.0.0",
+      binary: "usque.exe",
+      archive: "zip",
+      url: "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_windows_amd64.zip",
+      sha256: "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3",
+    })
+    expect(resolveAsset("usque", "linux", "arm64")).toMatchObject({
+      binary: "usque",
+      archive: "zip",
+      url: "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_arm64.zip",
     })
     expect(resolveAsset("tor", "darwin", "arm64")).toMatchObject({
       binary: "tor",
@@ -126,12 +201,14 @@ describe("egress dependency manifest", () => {
       sha256: "638ed43cc93cb5da91f794ff23fce1735fec3dc5c09ee87cc499d802c25d2d35",
     })
     expect(resolveAsset("wireproxy", "win32", "arm64")).toBeUndefined()
+    expect(resolveAsset("usque", "win32", "arm64")).toBeUndefined()
     expect(resolveAsset("tor", "freebsd", "x64")).toBeUndefined()
     expect(resolveAsset("wgcf", "linux", "riscv64")).toBeUndefined()
     expect(resolveAsset("impersonate", "freebsd", "x64")).toBeUndefined()
     expect(dependencyEnv).toEqual({
       wireproxy: "LARPCODE_WIREPROXY_BIN",
       wgcf: "LARPCODE_WGCF_BIN",
+      usque: "LARPCODE_USQUE_BIN",
       tor: "LARPCODE_TOR_BIN",
       impersonate: "LARPCODE_CURL_IMPERSONATE",
     })
@@ -144,6 +221,10 @@ describe("egress dependency manifest", () => {
         url: "https://raw.githubusercontent.com/ViRb3/wgcf/v2.3.1/LICENSE",
         sha256: "6f59111d0cb4d443c0cda4b85932c1f93a32137e31903b24877899e44e5d4a07",
       },
+      usque: {
+        url: "https://raw.githubusercontent.com/Diniboy1123/usque/v5.0.0/LICENSE.md",
+        sha256: "b3e9fec720528afc8d92644ee0ec9b2659324970dea9d34d8c547c783124fd4b",
+      },
       impersonate: {
         url: "https://raw.githubusercontent.com/lexiforest/curl-impersonate/v2.3.2/LICENSE",
         sha256: "c25fc35eb1692c95fa1406efca2f08cc14afda2c71d5cb1ae44da60358d1787b",
@@ -154,6 +235,9 @@ describe("egress dependency manifest", () => {
   test("missing asset messages are actionable", () => {
     expect(missingAssetMessage("wireproxy", "win32", "arm64")).toBe(
       "WARP is not available on Windows arm64 (no wireproxy release). Use Tor or Direct.",
+    )
+    expect(missingAssetMessage("usque", "win32", "arm64")).toBe(
+      "WARP MASQUE is not available on Windows arm64 (no usque release). Switch the WARP protocol to WireGuard, Tor, or Direct.",
     )
     expect(missingAssetMessage("wgcf", "freebsd", "x64")).toContain("WARP is not available for freebsd/x64")
     expect(missingAssetMessage("tor", "freebsd", "x64")).toContain("Tor is not available for freebsd/x64")
@@ -210,6 +294,41 @@ describe("tar.gz extraction safety", () => {
     const truncated = gzipSync(Buffer.concat([tarHeader("file", 100), Buffer.from("short")]))
     expect(() => extractTarGz(truncated)).toThrow("truncated")
     expect(() => extractTarGz(tarball([tarEntry("", "x")]))).toThrow("empty or invalid path")
+  })
+})
+
+describe("zip extraction safety", () => {
+  test("extracts stored and deflated files and skips directories", () => {
+    const archive = buildZip([
+      { name: "usque/", content: "", unixMode: 0o040755 },
+      { name: "usque/LICENSE.md", content: "MIT" },
+      { name: "usque/usque.exe", content: "binary-content", method: 8 },
+    ])
+    expect(extractZip(archive)).toEqual([
+      { path: "usque/LICENSE.md", data: Buffer.from("MIT") },
+      { path: "usque/usque.exe", data: Buffer.from("binary-content") },
+    ])
+  })
+
+  test("rejects invalid, unsafe, duplicate, encrypted, and unsupported entries", () => {
+    expect(() => extractZip(Buffer.from("not a zip"))).toThrow("not a valid zip")
+    expect(() => extractZip(buildZip([{ name: "/etc/passwd", content: "x" }]))).toThrow("absolute")
+    expect(() => extractZip(buildZip([{ name: "a/../../evil", content: "x" }]))).toThrow("escapes target")
+    expect(() =>
+      extractZip(
+        buildZip([
+          { name: "same", content: "a" },
+          { name: "./same", content: "b" },
+        ]),
+      ),
+    ).toThrow("duplicate entry")
+    expect(() => extractZip(buildZip([{ name: "link", content: "/etc/passwd", unixMode: 0o120777 }]))).toThrow(
+      "symlink",
+    )
+    expect(() => extractZip(buildZip([{ name: "encrypted", content: "x", encrypted: true }]))).toThrow("encrypted")
+    expect(() => extractZip(buildZip([{ name: "weird", content: "x", method: 99 }]))).toThrow(
+      "unsupported compression method",
+    )
   })
 })
 

@@ -6,6 +6,7 @@ import { errorMessage } from "../util/error"
 import { parseEgressState, type LarpcodeEgressState } from "../util/egress-label"
 
 export type LarpcodeEgress = "direct" | "warp" | "tor"
+export type LarpcodeWarpProtocol = "wireguard" | "masque"
 export type LarpcodeEgressAction = "setup" | "test" | "rotate" | "stop"
 
 export type LarpcodeRotationOutcome = {
@@ -39,17 +40,18 @@ export type LarpcodeSettings = {
   autoRotateMaxPerHour: number
   forceTor: boolean
   egress: LarpcodeEgress
+  warpProtocol: LarpcodeWarpProtocol
   resumeAfterRotation?: boolean
   egressIdentity?: boolean
   autoJbCatalogUrl?: string
   autoJbCatalogTtlHours?: number
 }
 
-export type LarpcodeSettingKey = "autoRotate" | "forceTor" | "egress"
+export type LarpcodeSettingKey = "autoRotate" | "forceTor" | "egress" | "warpProtocol"
 export type LarpcodeSettingSource = "env" | "file" | "default"
 
 export type LarpcodeDependency = {
-  id: "wireproxy" | "wgcf" | "tor" | "impersonate"
+  id: "wireproxy" | "wgcf" | "usque" | "tor" | "impersonate"
   name: string
   installed: boolean
   path?: string
@@ -170,7 +172,11 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
           method: "POST",
           body: JSON.stringify(patch),
         })
-        setStore({ status: "ready", data: body, error: undefined })
+        setStore({
+          status: "ready",
+          data: { ...body, egressState: parseEgressState(body.egressState) },
+          error: undefined,
+        })
         return body
       })
 

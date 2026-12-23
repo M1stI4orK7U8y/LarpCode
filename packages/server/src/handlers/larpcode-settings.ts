@@ -104,9 +104,18 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             )
           patch.egress = input.egress
         }
+        if ("warpProtocol" in input) {
+          if (input.warpProtocol !== "wireguard" && input.warpProtocol !== "masque")
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "warpProtocol must be wireguard or masque" },
+              { status: 400 },
+            )
+          patch.warpProtocol = input.warpProtocol
+        }
         if (Object.keys(patch).length === 0)
           return HttpServerResponse.jsonUnsafe({ ok: false, error: "no settings supplied" }, { status: 400 })
 
+        const before = LarpcodeSettings.resolved()
         const written = yield* Effect.result(
           Effect.try({
             try: () => LarpcodeSettings.set(patch),
@@ -121,13 +130,25 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
 
         // Apply the new route without waiting for a restart. Switching to
         // Direct stops the tunnel; selecting WARP/Tor starts the setup and
-        // returns its resulting state (ready or a structured failure).
+        // returns its resulting state (ready or a structured failure). Changing
+        // the WARP protocol while WARP is configured restarts WARP with the
+        // newly selected protocol.
+        const after = LarpcodeSettings.resolved()
+        const currentMode = getEgressState().mode
+        const protocolChanged = patch.warpProtocol !== undefined && patch.warpProtocol !== before.warpProtocol
+        const restartWarp =
+          patch.egress === undefined &&
+          patch.forceTor === undefined &&
+          protocolChanged &&
+          (currentMode === "warp" || (currentMode === "direct" && after.egress === "warp"))
         const applied =
           patch.egress !== undefined || patch.forceTor !== undefined
             ? yield* Effect.promise(() =>
                 applyEgressMode(patch.egress ?? (patch.forceTor ? "tor" : "warp")),
               )
-            : undefined
+            : restartWarp
+              ? yield* Effect.promise(() => applyEgressMode("warp", { force: true }))
+              : undefined
 
         const response = payload()
         if (!applied) return HttpServerResponse.jsonUnsafe(response)

@@ -26,7 +26,7 @@ export type RouteDecision = {
 
 export type WarpEndpoint = {
   readonly httpUrl: string
-  readonly socksUrl: string
+  readonly socksUrl?: string
   readonly healthPort?: number
   readonly exitIp?: string
 }
@@ -360,7 +360,7 @@ export type EgressClientDescriptor = {
   readonly exitIp?: string
   readonly step?: string
   readonly error?: string
-  readonly warp?: { readonly httpUrl: string; readonly socksUrl: string; readonly healthPort?: number }
+  readonly warp?: { readonly httpUrl: string; readonly socksUrl?: string; readonly healthPort?: number }
   readonly tor?: {
     readonly socksUrl: string
     readonly httpUrl: string
@@ -382,7 +382,11 @@ export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClient
     lastRequest: value.lastRequest,
     warp:
       value.warp && value.mode === "warp"
-        ? { httpUrl: value.warp.httpUrl, socksUrl: value.warp.socksUrl, healthPort: value.warp.healthPort }
+        ? {
+            httpUrl: value.warp.httpUrl,
+            ...(value.warp.socksUrl ? { socksUrl: value.warp.socksUrl } : {}),
+            healthPort: value.warp.healthPort,
+          }
         : undefined,
     tor:
       value.tor && value.mode === "tor"

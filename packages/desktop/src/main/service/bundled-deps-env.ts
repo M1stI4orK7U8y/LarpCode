@@ -8,7 +8,12 @@ import { join } from "node:path"
 // @opencode/util/larpcode-dependencies (env override -> bundled -> managed -> PATH).
 
 type BundledDependency = {
-  readonly env: "LARPCODE_CURL_IMPERSONATE" | "LARPCODE_WIREPROXY_BIN" | "LARPCODE_WGCF_BIN" | "LARPCODE_TOR_BIN"
+  readonly env:
+    | "LARPCODE_CURL_IMPERSONATE"
+    | "LARPCODE_WIREPROXY_BIN"
+    | "LARPCODE_WGCF_BIN"
+    | "LARPCODE_USQUE_BIN"
+    | "LARPCODE_TOR_BIN"
   readonly folders: readonly string[]
   readonly binary: string
 }
@@ -17,6 +22,7 @@ const BUNDLED_DEPENDENCIES: readonly BundledDependency[] = [
   { env: "LARPCODE_CURL_IMPERSONATE", folders: ["impersonate"], binary: "curl-impersonate" },
   { env: "LARPCODE_WIREPROXY_BIN", folders: ["warp", "wireproxy"], binary: "wireproxy" },
   { env: "LARPCODE_WGCF_BIN", folders: ["warp", "wgcf"], binary: "wgcf" },
+  { env: "LARPCODE_USQUE_BIN", folders: ["warp", "usque"], binary: "usque" },
   { env: "LARPCODE_TOR_BIN", folders: ["tor"], binary: "tor" },
 ]
 

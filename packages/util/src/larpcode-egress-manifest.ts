@@ -2,7 +2,7 @@
 // Every runtime download is verified against the SHA256 recorded here before
 // extraction or installation. Bundled copies are preferred by the resolver.
 
-export type EgressDependencyID = "wireproxy" | "wgcf" | "tor" | "impersonate"
+export type EgressDependencyID = "wireproxy" | "wgcf" | "usque" | "tor" | "impersonate"
 
 export type EgressAsset = {
   readonly id: EgressDependencyID
@@ -13,16 +13,18 @@ export type EgressAsset = {
   readonly url: string
   readonly sha256: string
   readonly binary: string
-  readonly archive: "tar.gz" | "file"
+  readonly archive: "tar.gz" | "zip" | "file"
 }
 
 export const WIREPROXY_VERSION = "1.1.3"
 export const WGCF_VERSION = "2.3.1"
+export const USQUE_VERSION = "5.0.0"
 export const TOR_VERSION = "16.0.1"
 export const IMPERSONATE_VERSION = "2.3.2"
 
 const WIREPROXY_RELEASE = "https://github.com/windtf/wireproxy/releases/download/v1.1.3"
 const WGCF_RELEASE = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1"
+const USQUE_RELEASE = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0"
 const TOR_RELEASE = "https://archive.torproject.org/tor-package-archive/torbrowser/16.0.1"
 const IMPERSONATE_RELEASE = "https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.2"
 
@@ -50,6 +52,14 @@ const WGCF_SHA: Record<string, string> = {
   "linux/arm64": "710ab2d8ac145d81a4cf0c11bdb0e05914f77ae2a45f67b87e718d84b4cb7301",
   "darwin/amd64": "de295a28dd7503cd779c9afa2bf2e59435107bace94bdc0b57b66d8c9d9408ad",
   "darwin/arm64": "45be8d5ea91fd0b938a1775fd3e0b29a33b756b6cc67a0a9f305bcf86ff608c2",
+}
+
+const USQUE_SHA: Record<string, string> = {
+  "windows/amd64": "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3",
+  "linux/amd64": "5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72",
+  "linux/arm64": "8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531",
+  "darwin/amd64": "c8e9e9aafdda82d3c38a1a18032dc59d47fcd520e280e88bd9aa599e34a495a9",
+  "darwin/arm64": "839cf55b34e16ea3b5746c5a097b569f3f89302681cd1cf293e42d5928ec6fa0",
 }
 
 const TOR_SHA: Record<string, string> = {
@@ -104,6 +114,27 @@ function wgcfAsset(platform: NodeJS.Platform, arch: string): EgressAsset | undef
     sha256,
     binary: `wgcf${suffix}`,
     archive: "file",
+  }
+}
+
+function usqueAsset(platform: NodeJS.Platform, arch: string): EgressAsset | undefined {
+  const os = platform === "win32" ? "windows" : platform === "darwin" ? "darwin" : platform === "linux" ? "linux" : undefined
+  const a = normalizeArch(arch)
+  if (!os || !a) return undefined
+  const key = `${os}/${a}`
+  const sha256 = USQUE_SHA[key]
+  if (!sha256) return undefined
+  const suffix = os === "windows" ? ".exe" : ""
+  return {
+    id: "usque",
+    name: "usque",
+    version: USQUE_VERSION,
+    platform: os === "windows" ? "win32" : os === "darwin" ? "darwin" : "linux",
+    arch: a === "amd64" ? "x64" : "arm64",
+    url: `${USQUE_RELEASE}/usque_${USQUE_VERSION}_${os}_${a}.zip`,
+    sha256,
+    binary: `usque${suffix}`,
+    archive: "zip",
   }
 }
 
@@ -164,6 +195,7 @@ export function resolveAsset(
 ): EgressAsset | undefined {
   if (id === "wireproxy") return wireproxyAsset(platform, arch)
   if (id === "wgcf") return wgcfAsset(platform, arch)
+  if (id === "usque") return usqueAsset(platform, arch)
   if (id === "tor") return torAsset(platform, arch)
   return impersonateAsset(platform, arch)
 }
@@ -172,7 +204,7 @@ export function allAssets(): EgressAsset[] {
   const result: EgressAsset[] = []
   for (const platform of ["win32", "linux", "darwin"] as const) {
     for (const arch of ["x64", "arm64"]) {
-      for (const id of ["wireproxy", "wgcf", "tor", "impersonate"] as const) {
+      for (const id of ["wireproxy", "wgcf", "usque", "tor", "impersonate"] as const) {
         const asset = resolveAsset(id, platform, arch)
         if (asset) result.push(asset)
       }
@@ -184,15 +216,18 @@ export function allAssets(): EgressAsset[] {
 export function missingAssetMessage(id: EgressDependencyID, platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
   if (id === "wireproxy" && platform === "win32" && (arch === "arm64" || arch === "aarch64"))
     return "WARP is not available on Windows arm64 (no wireproxy release). Use Tor or Direct."
+  if (id === "usque" && platform === "win32" && (arch === "arm64" || arch === "aarch64"))
+    return "WARP MASQUE is not available on Windows arm64 (no usque release). Switch the WARP protocol to WireGuard, Tor, or Direct."
   if (id === "impersonate")
     return `curl-impersonate is not available for ${platform}/${arch}. Use native fetch or another network mode.`
-  const label = id === "wireproxy" ? "WARP" : id === "wgcf" ? "WARP" : "Tor"
+  const label = id === "wireproxy" ? "WARP" : id === "wgcf" ? "WARP" : id === "usque" ? "WARP MASQUE" : "Tor"
   return `${label} is not available for ${platform}/${arch}. Use Direct or another network mode.`
 }
 
 export const dependencyEnv: Record<EgressDependencyID, string> = {
   wireproxy: "LARPCODE_WIREPROXY_BIN",
   wgcf: "LARPCODE_WGCF_BIN",
+  usque: "LARPCODE_USQUE_BIN",
   tor: "LARPCODE_TOR_BIN",
   impersonate: "LARPCODE_CURL_IMPERSONATE",
 }
@@ -204,7 +239,7 @@ export type DependencyLicense = {
 
 // License texts are fetched from the pinned release tags and verified like
 // the binaries so bundled installs ship the exact upstream notices.
-export const DEPENDENCY_LICENSES: Record<"wireproxy" | "wgcf" | "impersonate", DependencyLicense> = {
+export const DEPENDENCY_LICENSES: Record<"wireproxy" | "wgcf" | "usque" | "impersonate", DependencyLicense> = {
   wireproxy: {
     url: "https://raw.githubusercontent.com/windtf/wireproxy/v1.1.3/LICENSE",
     sha256: "12e05cf70e2876d0cfd1c649e1c0032f82a370b365dcccd7d5a03feee17f2625",
@@ -212,6 +247,10 @@ export const DEPENDENCY_LICENSES: Record<"wireproxy" | "wgcf" | "impersonate", D
   wgcf: {
     url: "https://raw.githubusercontent.com/ViRb3/wgcf/v2.3.1/LICENSE",
     sha256: "6f59111d0cb4d443c0cda4b85932c1f93a32137e31903b24877899e44e5d4a07",
+  },
+  usque: {
+    url: "https://raw.githubusercontent.com/Diniboy1123/usque/v5.0.0/LICENSE.md",
+    sha256: "b3e9fec720528afc8d92644ee0ec9b2659324970dea9d34d8c547c783124fd4b",
   },
   impersonate: {
     url: "https://raw.githubusercontent.com/lexiforest/curl-impersonate/v2.3.2/LICENSE",

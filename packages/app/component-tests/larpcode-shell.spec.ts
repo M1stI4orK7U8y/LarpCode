@@ -192,6 +192,27 @@ story("opens Network settings from the egress indicator", async ({ mount, page }
   await expect(page.locator('[data-action="settings-network-mode-warp"]')).toHaveAttribute("aria-checked", "true")
 })
 
+story("shows the MASQUE default WARP protocol and switches to WireGuard", async ({ mount, page }) => {
+  await mountShell(page, mount, { egress: "warp-failed", kit: "graphite", content: "new-session" }, { width: 1440, height: 900 })
+  await page.locator('[data-action="titlebar-network"]').click()
+
+  const masque = page.locator('[data-action="settings-network-protocol-masque"]')
+  const wireguard = page.locator('[data-action="settings-network-protocol-wireguard"]')
+  await expect(masque).toHaveAttribute("aria-checked", "true")
+  await expect(wireguard).toHaveAttribute("aria-checked", "false")
+  await expect(page.locator('[data-action="settings-network-protocol-hint"]')).toContainText("MASQUE is the default")
+  await expect(page.locator('[data-action="settings-network-masque-hint"]')).toContainText(
+    "MASQUE exit IPs are hitting limits. Try switching the WARP protocol to WireGuard.",
+  )
+  await expect(page.locator('[data-action="settings-network-switch-protocol"]')).toContainText("Switch to WireGuard")
+
+  await wireguard.click()
+  await expect(wireguard).toHaveAttribute("aria-checked", "true")
+  await expect(masque).toHaveAttribute("aria-checked", "false")
+  await expect(page.locator('[data-action="settings-network-masque-hint"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-switch-protocol"]')).toContainText("Switch to MASQUE")
+})
+
 story("shows automatic rotation settings in Direct mode and saves the hourly cap", async ({ mount, page }) => {
   await mountShell(page, mount, { egress: "direct", kit: "graphite", content: "new-session" }, { width: 1440, height: 900 })
   await page.locator('[data-action="titlebar-network"]').click()

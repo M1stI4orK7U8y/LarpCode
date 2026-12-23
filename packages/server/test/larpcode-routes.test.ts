@@ -11,6 +11,7 @@ const configRoot = path.join(root, "config")
 const envKeys = [
   "XDG_DATA_HOME",
   "LARPCODE_EGRESS",
+  "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_JB_CATALOG_URL",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
@@ -22,6 +23,7 @@ const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) 
 process.env.XDG_DATA_HOME = root
 process.env.LARPCODE_EGRESS = "direct"
 process.env.LARPCODE_AUTO_JB_CATALOG_URL = ""
+delete process.env.LARPCODE_WARP_PROTOCOL
 delete process.env.LARPCODE_AUTO_ROTATE
 delete process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR
 
@@ -32,6 +34,7 @@ const settings = await import("@opencode/util/larpcode-settings")
 const state = await import("@opencode/util/larpcode-egress-state")
 const history = await import("@opencode/util/larpcode-egress-history")
 const router = await import("@opencode/util/larpcode-egress-router")
+const service = await import("@opencode/core/larpcode-egress-service")
 
 afterAll(() => {
   router.uninstallGlobalEgressFetch()
@@ -46,9 +49,11 @@ afterEach(() => {
   process.env.XDG_DATA_HOME = root
   process.env.LARPCODE_EGRESS = "direct"
   process.env.LARPCODE_AUTO_JB_CATALOG_URL = ""
+  delete process.env.LARPCODE_WARP_PROTOCOL
   delete process.env.LARPCODE_AUTO_ROTATE
   delete process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR
   router.uninstallGlobalEgressFetch()
+  service._resetEgressServiceForTests()
   state.resetEgressSnapshot()
   history.resetEgressHistory()
   fs.rmSync(path.join(root, "opencode"), { recursive: true, force: true })
@@ -431,6 +436,117 @@ describe("LarpCode server routes", () => {
         tokens_cache_read: 0,
         tokens_cache_write: 0,
       })
+    }),
+  )
+
+  it.live("validates warpProtocol and restarts an active WARP tunnel when the protocol changes", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+      delete process.env.LARPCODE_EGRESS
+      const masqueTunnel = {
+        dir: root,
+        configPath: path.join(root, "usque-config.json"),
+        pidFile: path.join(root, "usque.pid"),
+        logPath: path.join(root, "usque.log"),
+        httpPort: 43011,
+        username: "u",
+        password: "p",
+        httpUrl: "http://u:p@127.0.0.1:43011",
+        exitIp: "2a09:bac5:50a:36e6::578:6",
+      }
+      const wireTunnel = {
+        ...masqueTunnel,
+        configPath: path.join(root, "wireproxy.conf"),
+        pidFile: path.join(root, "wireproxy.pid"),
+        logPath: path.join(root, "wireproxy.log"),
+        socksPort: 43012,
+        socksUrl: "socks5://u:p@127.0.0.1:43012",
+        exitIp: "203.0.113.20",
+      }
+      let setupMasqueCalls = 0
+      let setupWarpCalls = 0
+      service._resetEgressServiceForTests({
+        stopWarp: async () => {},
+        stopMasque: async () => {},
+        stopTor: async () => {},
+        setupMasque: async () => {
+          setupMasqueCalls += 1
+          return { ok: true as const, tunnel: masqueTunnel }
+        },
+        setupWarp: async () => {
+          setupWarpCalls += 1
+          return { ok: true as const, tunnel: wireTunnel }
+        },
+      })
+
+      const initial = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/settings"))
+      expect(initial.status).toBe(200)
+      expect(initial.json.settings.warpProtocol).toBe("masque")
+      expect(initial.json.sources.warpProtocol).toBe("default")
+      expect(initial.json.egressState).toMatchObject({ mode: "direct", phase: "off" })
+
+      const bad = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpProtocol: "quic" }),
+      )
+      expect(bad.status).toBe(400)
+      expect(bad.json).toEqual({ ok: false, error: "warpProtocol must be wireguard or masque" })
+      expect(settings.resolved().warpProtocol).toBe("masque")
+
+      const startMasque = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { egress: "warp" }),
+      )
+      expect(startMasque.status).toBe(200)
+      expect(startMasque.json).toMatchObject({
+        ok: true,
+        settings: { egress: "warp", warpProtocol: "masque" },
+        egressState: { mode: "warp", phase: "ready", exitIp: masqueTunnel.exitIp },
+      })
+      expect(setupMasqueCalls).toBe(1)
+      expect(setupWarpCalls).toBe(0)
+
+      const toWireguard = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpProtocol: "wireguard" }),
+      )
+      expect(toWireguard.status).toBe(200)
+      expect(toWireguard.json).toMatchObject({
+        ok: true,
+        settings: { egress: "warp", warpProtocol: "wireguard" },
+        sources: { warpProtocol: "file" },
+        egressState: { mode: "warp", phase: "ready", exitIp: wireTunnel.exitIp },
+      })
+      expect(setupWarpCalls).toBe(1)
+
+      // Re-posting the same protocol does not restart the live tunnel.
+      const same = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpProtocol: "wireguard" }),
+      )
+      expect(same.status).toBe(200)
+      expect(same.json.ok).toBe(true)
+      expect(setupWarpCalls).toBe(1)
+
+      yield* Effect.promise(() => call(routes, "POST", "/_larpcode/settings", { egress: "direct" }))
+      const savedOnly = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpProtocol: "masque" }),
+      )
+      expect(savedOnly.status).toBe(200)
+      expect(savedOnly.json.settings).toMatchObject({ egress: "direct", warpProtocol: "masque" })
+      expect(savedOnly.json.egressState).toMatchObject({ mode: "direct", phase: "off" })
+      expect(setupMasqueCalls).toBe(1)
+
+      // A protocol change while persisted egress is WARP restarts WARP even if
+      // the in-memory snapshot was seeded as Direct.
+      settings.set({ egress: "warp", warpProtocol: "wireguard" })
+      state.setEgressSnapshot({ mode: "direct", phase: "off" })
+      const restartMasque = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpProtocol: "masque" }),
+      )
+      expect(restartMasque.status).toBe(200)
+      expect(restartMasque.json).toMatchObject({
+        ok: true,
+        settings: { egress: "warp", warpProtocol: "masque" },
+        egressState: { mode: "warp", phase: "ready", exitIp: masqueTunnel.exitIp },
+      })
+      expect(setupMasqueCalls).toBe(2)
     }),
   )
 

@@ -1,4 +1,5 @@
 import { installDependency } from "@opencode/util/larpcode-deps-install"
+import { requiredDependencies } from "@opencode/util/larpcode-dependencies"
 import { resolveAsset, type EgressDependencyID } from "@opencode/util/larpcode-egress-manifest"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Effect } from "effect"
@@ -9,26 +10,29 @@ import { errorMessage } from "../../../util/error"
 import { attempt, discover, fetchJson, isEgressState, renderState, write, writeDependencyNotice } from "./shared"
 
 const handler = Effect.fn("cli.egress.setup")(function* () {
-  const mode = LarpcodeSettings.resolved().egress
+  const settings = LarpcodeSettings.resolved()
+  const mode = settings.egress
+  const protocol = settings.warpProtocol
   if (mode === "direct") {
     return yield* Effect.fail(new Error("Select Cloudflare WARP or Tor first: larpcode egress mode warp|tor"))
   }
   const target = yield* discover()
 
   if (!target) {
-    write(`${mode === "tor" ? "Installing Tor dependencies" : "Installing WARP dependencies"} for mode ${mode}.`)
-    const ids: EgressDependencyID[] = mode === "tor" ? ["tor"] : ["wireproxy", "wgcf"]
+    const protocolLabel = mode === "warp" ? ` (${protocol})` : ""
+    write(`${mode === "tor" ? "Installing Tor dependencies" : "Installing WARP dependencies"} for mode ${mode}${protocolLabel}.`)
+    const ids: EgressDependencyID[] = requiredDependencies(mode, protocol)
     for (const id of ids) {
       const asset = resolveAsset(id)
       if (!asset) {
         const error = `No ${id} build is available for this platform.`
-        writeDependencyNotice({ mode, step: "dependency", error })
+        writeDependencyNotice({ mode, protocol, step: "dependency", error })
         return yield* Effect.fail(new Error(error))
       }
       write(`Installing ${asset.name} ${asset.version}…`)
       const result = yield* attempt(() => installDependency(id))
       if (!result.ok) {
-        writeDependencyNotice({ mode, step: `install-${id}`, error: result.error })
+        writeDependencyNotice({ mode, protocol, step: `install-${id}`, error: result.error })
         return yield* Effect.fail(new Error(result.error))
       }
       write(`Installed ${result.asset.name} ${result.asset.version} · ${result.path}`)
@@ -51,6 +55,7 @@ const handler = Effect.fn("cli.egress.setup")(function* () {
   if (status !== 200 || body.ok !== true) {
     writeDependencyNotice({
       mode: state?.mode ?? mode,
+      protocol,
       step: state?.step,
       error: typeof body.error === "string" ? body.error : state?.error,
     })

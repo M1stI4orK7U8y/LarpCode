@@ -5,10 +5,12 @@ import {
   IMPERSONATE_VERSION,
   resolveAsset,
   TOR_VERSION,
+  USQUE_VERSION,
   WGCF_VERSION,
   WIREPROXY_VERSION,
   type EgressDependencyID,
 } from "./larpcode-egress-manifest.js"
+import type { WarpProtocol } from "./larpcode-settings.js"
 import { installedAsset } from "./larpcode-deps-install.js"
 import { larpcodeDataDir } from "./larpcode-egress-state.js"
 
@@ -54,6 +56,7 @@ export type Report = {
 function binaryNames(id: DependencyID): string[] {
   if (id === "wireproxy") return process.platform === "win32" ? ["wireproxy.exe"] : ["wireproxy"]
   if (id === "wgcf") return process.platform === "win32" ? ["wgcf.exe"] : ["wgcf"]
+  if (id === "usque") return process.platform === "win32" ? ["usque.exe"] : ["usque"]
   if (id === "tor") return process.platform === "win32" ? ["tor.exe"] : ["tor"]
   return process.platform === "win32" ? ["curl-impersonate.exe"] : ["curl-impersonate"]
 }
@@ -65,6 +68,7 @@ function impersonateDisabled(value: string): boolean {
 function bundledFolders(id: DependencyID): string[] {
   if (id === "wireproxy") return ["warp", "wireproxy"]
   if (id === "wgcf") return ["warp", "wgcf"]
+  if (id === "usque") return ["warp", "usque"]
   if (id === "tor") return ["tor"]
   return ["impersonate"]
 }
@@ -118,6 +122,10 @@ export function findWireproxy(): string | undefined {
 
 export function findWgcf(): string | undefined {
   return resolveDependency("wgcf").path
+}
+
+export function findUsque(): string | undefined {
+  return resolveDependency("usque").path
 }
 
 export function findTor(): string | undefined {
@@ -204,6 +212,7 @@ function managedMarkerVersion(id: EgressDependencyID, binary: string): string | 
 function pinnedVersion(id: DependencyID): string {
   if (id === "wireproxy") return WIREPROXY_VERSION
   if (id === "wgcf") return WGCF_VERSION
+  if (id === "usque") return USQUE_VERSION
   if (id === "tor") return TOR_VERSION
   return IMPERSONATE_VERSION
 }
@@ -270,6 +279,12 @@ export function inspect(): Report {
     "WARP registration and profile generation use the bundled wgcf.",
     "wgcf was not found (bundled, managed install, or PATH).",
   )
+  const usque = dependencyReport(
+    "usque",
+    "usque",
+    "Cloudflare WARP MASQUE traffic uses the bundled usque sidecar.",
+    "usque was not found (bundled, managed install, or PATH).",
+  )
   const tor = dependencyReport(
     "tor",
     "Tor",
@@ -282,7 +297,7 @@ export function inspect(): Report {
     "opencode.ai requests carry a browser TLS fingerprint.",
     "curl-impersonate was not found (bundled, managed install, or PATH).",
   )
-  const dependencies = [wireproxy, wgcf, tor, impersonate]
+  const dependencies = [wireproxy, wgcf, usque, tor, impersonate]
   const proxy = proxyValue()
   return {
     dependencies,
@@ -303,6 +318,7 @@ export type DependencyMode = "direct" | "warp" | "tor" | "unknown"
 
 export type DependencyFailureInput = {
   readonly mode?: string
+  readonly protocol?: WarpProtocol
   readonly step?: string
   readonly error?: string
 }
@@ -317,15 +333,19 @@ export type DependencyNotice = {
 }
 
 /** Dependencies required before a mode can start a tunnel. */
-export function requiredDependencies(mode: string | undefined): EgressDependencyID[] {
-  if (mode === "warp") return ["wireproxy", "wgcf"]
+export function requiredDependencies(mode: string | undefined, protocol: WarpProtocol = "wireguard"): EgressDependencyID[] {
+  if (mode === "warp") return protocol === "masque" ? ["usque"] : ["wireproxy", "wgcf"]
   if (mode === "tor") return ["tor"]
   return []
 }
 
 /** Missing dependencies for a mode, in dependency-report order. */
-export function missingDependenciesFor(mode: string | undefined, report: Report = inspect()): Dependency[] {
-  const required = requiredDependencies(mode)
+export function missingDependenciesFor(
+  mode: string | undefined,
+  report: Report = inspect(),
+  protocol: WarpProtocol = "wireguard",
+): Dependency[] {
+  const required = requiredDependencies(mode, protocol)
   if (required.length === 0) return []
   return report.dependencies.filter(
     (dependency) => dependency.id !== "impersonate" && required.includes(dependency.id) && !dependency.installed,
@@ -334,11 +354,11 @@ export function missingDependenciesFor(mode: string | undefined, report: Report 
 
 const DEPENDENCY_ERROR_PATTERNS = [
   /missing (?:warp )?dependenc/i,
-  /\b(?:wireproxy|wgcf|tor)(?: binary)? was not found\b/i,
+  /\b(?:wireproxy|wgcf|usque|tor)(?: binary)? was not found\b/i,
   /was not found \(bundled/i,
   /not found \(bundled, managed/i,
-  /could not install (?:wireproxy|wgcf|tor|tor expert bundle)/i,
-  /no (?:wireproxy|wgcf|tor) build is available/i,
+  /could not install (?:wireproxy|wgcf|usque|tor|tor expert bundle)/i,
+  /no (?:wireproxy|wgcf|usque|tor) build is available/i,
   /(?:warp|tor) is not available (?:on|for) /i,
 ]
 
@@ -358,8 +378,14 @@ function modeFromFailure(input: DependencyFailureInput, error: string): Dependen
   if (input.mode === "direct" || input.mode === "warp" || input.mode === "tor") return input.mode
   const text = `${input.step ?? ""} ${error}`.toLowerCase()
   if (text.includes("install-tor") || /\btor\b/.test(text)) return "tor"
-  if (text.includes("wireproxy") || text.includes("wgcf") || text.includes("warp")) return "warp"
+  if (text.includes("wireproxy") || text.includes("wgcf") || text.includes("usque") || text.includes("warp")) return "warp"
   return "unknown"
+}
+
+function protocolFromFailure(input: DependencyFailureInput, error: string): WarpProtocol {
+  if (input.protocol === "wireguard" || input.protocol === "masque") return input.protocol
+  const text = `${input.step ?? ""} ${error}`.toLowerCase()
+  return text.includes("usque") || text.includes("masque") ? "masque" : "wireguard"
 }
 
 function joinNames(names: readonly string[]): string {
@@ -375,7 +401,7 @@ export function dependencyFailureNotice(
 ): DependencyNotice | undefined {
   if (!isDependencyFailure(input)) return undefined
   const mode = modeFromFailure(input, input.error ?? "")
-  const required = requiredDependencies(mode)
+  const required = requiredDependencies(mode, protocolFromFailure(input, input.error ?? ""))
   const isRequired = (dependency: Dependency): dependency is Dependency & { id: EgressDependencyID } =>
     dependency.id !== "impersonate" && required.includes(dependency.id)
   let missing: Dependency[] =

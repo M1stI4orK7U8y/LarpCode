@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
-import { gunzipSync } from "node:zlib"
+import { gunzipSync, inflateRawSync } from "node:zlib"
 import { dependencyEnv, resolveAsset, type EgressAsset, type EgressDependencyID, missingAssetMessage } from "./larpcode-egress-manifest.js"
 import { larpcodeDataDir, rawFetch, writeDiag } from "./larpcode-egress-state.js"
 
@@ -123,6 +123,79 @@ export function extractTarGz(data: Buffer): TarEntry[] {
   return entries
 }
 
+const ZIP_EOCD_SIGNATURE = 0x06054b50
+const ZIP_CENTRAL_SIGNATURE = 0x02014b50
+const ZIP_LOCAL_SIGNATURE = 0x04034b50
+
+// Minimal zip reader (stored + deflate). Rejects encrypted entries, zip64,
+// symlinks, directories with traversal, and any path escaping the root.
+export function extractZip(data: Buffer): TarEntry[] {
+  let eocd = -1
+  const min = Math.max(0, data.length - 65_557)
+  for (let offset = data.length - 22; offset >= min; offset--) {
+    if (data.readUInt32LE(offset) === ZIP_EOCD_SIGNATURE) {
+      eocd = offset
+      break
+    }
+  }
+  if (eocd === -1) throw new Error("archive is not a valid zip file")
+  const count = data.readUInt16LE(eocd + 10)
+  const directoryOffset = data.readUInt32LE(eocd + 16)
+  if (directoryOffset === 0xffffffff || count === 0xffff)
+    throw new Error("zip64 archives are not supported")
+  const entries: TarEntry[] = []
+  const seen = new Set<string>()
+  let cursor = directoryOffset
+  for (let index = 0; index < count; index++) {
+    if (cursor + 46 > data.length || data.readUInt32LE(cursor) !== ZIP_CENTRAL_SIGNATURE)
+      throw new Error("zip central directory is corrupt")
+    const flags = data.readUInt16LE(cursor + 8)
+    if ((flags & 0x1) !== 0) throw new Error("zip contains encrypted entries")
+    const method = data.readUInt16LE(cursor + 10)
+    const compressedSize = data.readUInt32LE(cursor + 20)
+    const uncompressedSize = data.readUInt32LE(cursor + 24)
+    const nameLength = data.readUInt16LE(cursor + 28)
+    const extraLength = data.readUInt16LE(cursor + 30)
+    const commentLength = data.readUInt16LE(cursor + 32)
+    const externalAttributes = data.readUInt32LE(cursor + 38)
+    const localOffset = data.readUInt32LE(cursor + 42)
+    const nameStart = cursor + 46
+    const nameEnd = nameStart + nameLength
+    if (nameEnd > data.length) throw new Error("zip central directory is corrupt")
+    const rawName = data.subarray(nameStart, nameEnd).toString("utf8")
+    cursor = nameEnd + extraLength + commentLength
+
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff)
+      throw new Error("zip64 archives are not supported")
+    const unixMode = (externalAttributes >>> 16) & 0xffff
+    if ((unixMode & 0xf000) === 0xa000) throw new Error(`archive contains a symlink: ${rawName}`)
+    if (rawName.endsWith("/") || (unixMode & 0xf000) === 0x4000) {
+      safeTarPath(rawName)
+      continue
+    }
+
+    const safePath = safeTarPath(rawName)
+    if (seen.has(safePath)) throw new Error(`archive contains duplicate entry: ${safePath}`)
+    seen.add(safePath)
+
+    if (localOffset + 30 > data.length || data.readUInt32LE(localOffset) !== ZIP_LOCAL_SIGNATURE)
+      throw new Error("zip local header is corrupt")
+    const localNameLength = data.readUInt16LE(localOffset + 26)
+    const localExtraLength = data.readUInt16LE(localOffset + 28)
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength
+    const dataEnd = dataStart + compressedSize
+    if (dataEnd > data.length) throw new Error("archive entry is truncated")
+    const compressed = data.subarray(dataStart, dataEnd)
+    let body: Buffer
+    if (method === 0) body = Buffer.from(compressed)
+    else if (method === 8) body = inflateRawSync(compressed)
+    else throw new Error(`archive uses unsupported compression method: ${method}`)
+    if (body.length !== uncompressedSize) throw new Error(`archive entry size mismatch: ${rawName}`)
+    entries.push({ path: safePath, data: body })
+  }
+  return entries
+}
+
 function sha256(data: Buffer): string {
   return createHash("sha256").update(data).digest("hex")
 }
@@ -211,8 +284,8 @@ export async function installDependency(
     mkdirSync(staging, { recursive: true })
     const binaryName = asset.binary
 
-    if (asset.archive === "tar.gz") {
-      const entries = extractTarGz(bytes)
+    if (asset.archive === "tar.gz" || asset.archive === "zip") {
+      const entries = asset.archive === "tar.gz" ? extractTarGz(bytes) : extractZip(bytes)
       const binary = findEntry(entries, binaryName)
       if (!binary) throw new Error(`${binaryName} not found in ${asset.url}`)
       const wantsGeo = id === "tor"
@@ -221,7 +294,7 @@ export async function installDependency(
         const keep =
           base === binaryName ||
           (wantsGeo && (base === "geoip" || base === "geoip6")) ||
-          (id === "wireproxy" && /^(LICENSE|README)/i.test(base)) ||
+          ((id === "wireproxy" || id === "usque") && /^(LICENSE|README)/i.test(base)) ||
           (id === "impersonate" && base === "LICENSE")
         if (!keep) continue
         writeFileSync(join(staging, base), entry.data)

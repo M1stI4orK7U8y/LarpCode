@@ -1,5 +1,6 @@
 import { Effect } from "effect"
 import { EOL } from "node:os"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Commands } from "../../commands"
 import { Runtime } from "../../../framework/runtime"
 import { errorMessage } from "../../../util/error"
@@ -16,6 +17,7 @@ const handler = Effect.fn("cli.egress.test")(function* () {
   if (status !== 200 || body.ok !== true) {
     writeDependencyNotice({
       mode: state?.mode,
+      protocol: LarpcodeSettings.resolved().warpProtocol,
       step: state?.step,
       error: typeof body.error === "string" ? body.error : state?.error,
     })

@@ -77,7 +77,7 @@ export function applyClientDescriptor(descriptor: EgressClientDescriptor): void 
       warp: descriptor.warp
         ? {
             httpUrl: descriptor.warp.httpUrl,
-            socksUrl: descriptor.warp.socksUrl,
+            ...(descriptor.warp.socksUrl ? { socksUrl: descriptor.warp.socksUrl } : {}),
             healthPort: descriptor.warp.healthPort,
             exitIp: descriptor.exitIp,
           }

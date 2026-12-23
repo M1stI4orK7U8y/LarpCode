@@ -13,6 +13,7 @@ const envKeys = [
   "LARPCODE_CURL_IMPERSONATE",
   "LARPCODE_WIREPROXY_BIN",
   "LARPCODE_WGCF_BIN",
+  "LARPCODE_USQUE_BIN",
   "XDG_DATA_HOME",
 ] as const
 
@@ -26,7 +27,7 @@ beforeEach(() => {
   saved = new Map(envKeys.map((key) => [key, process.env[key]]))
   hadResourcesPath = "resourcesPath" in process
   savedResourcesPath = (process as { resourcesPath?: string }).resourcesPath
-  for (const key of ["LARPCODE_TOR_BIN", "LARPCODE_CURL_IMPERSONATE", "LARPCODE_WIREPROXY_BIN", "LARPCODE_WGCF_BIN"]) {
+  for (const key of ["LARPCODE_TOR_BIN", "LARPCODE_CURL_IMPERSONATE", "LARPCODE_WIREPROXY_BIN", "LARPCODE_WGCF_BIN", "LARPCODE_USQUE_BIN"]) {
     delete process.env[key]
   }
   process.env.PATH = ""
@@ -110,6 +111,42 @@ describe("larpcode dependencies on PATH", () => {
   })
 })
 
+describe("usque dependency resolution", () => {
+  test("resolves env -> bundled -> managed -> PATH and fails closed for invalid env", () => {
+    const binaryName = process.platform === "win32" ? "usque.exe" : "usque"
+    const pathBinary = write(path.join(root, "path-bin", binaryName))
+    process.env.PATH = path.dirname(pathBinary)
+    const asset = resolveAsset("usque")!
+    const managedDir = path.join(root, "xdg", "opencode", "larpcode", "deps", "usque", asset.version)
+    const managed = write(path.join(managedDir, asset.binary), "binary")
+    write(path.join(managedDir, "manifest.json"), JSON.stringify({ id: "usque", version: asset.version, sha256: asset.sha256 }))
+    const resources = path.join(root, "resources")
+    ;(process as { resourcesPath?: string }).resourcesPath = resources
+    const bundled = write(path.join(resources, "deps", "warp", asset.binary), "binary")
+    const envBinary = write(path.join(root, "custom-usque", asset.binary), "binary")
+
+    process.env.LARPCODE_USQUE_BIN = envBinary
+    expect(resolveDependency("usque")).toEqual({ path: envBinary, source: "env" })
+
+    delete process.env.LARPCODE_USQUE_BIN
+    expect(resolveDependency("usque")).toEqual({ path: bundled, source: "bundled" })
+
+    delete (process as { resourcesPath?: string }).resourcesPath
+    expect(resolveDependency("usque")).toEqual({ path: managed, source: "managed" })
+
+    fs.rmSync(managedDir, { recursive: true, force: true })
+    expect(resolveDependency("usque")).toEqual({ path: pathBinary, source: "path" })
+
+    const missing = path.join(root, "missing-usque")
+    process.env.LARPCODE_USQUE_BIN = missing
+    expect(resolveDependency("usque")).toEqual({ reason: "invalid-env", envValue: missing })
+    expect(inspect().dependencies.find((dependency) => dependency.id === "usque")).toMatchObject({
+      installed: false,
+      detail: `LARPCODE_USQUE_BIN points to ${missing}, which does not exist (explicit override fails closed).`,
+    })
+  })
+})
+
 describe("curl-impersonate resolution", () => {
   test("resolves env -> bundled -> managed -> PATH in order", () => {
     const pathBinary = write(path.join(root, "path-bin", binaryName))
@@ -167,6 +204,7 @@ describe("curl-impersonate resolution", () => {
     expect(report.dependencies.map((dependency) => dependency.id)).toEqual([
       "wireproxy",
       "wgcf",
+      "usque",
       "tor",
       "impersonate",
     ])

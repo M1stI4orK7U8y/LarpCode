@@ -28,13 +28,14 @@ function payload(autoJb: boolean, selection: string, overrides: SettingsOverride
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "warp",
+      warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
       ...overrides,
     },
-    sources: { autoRotate: "default", forceTor: "default", egress: "default" },
+    sources: { autoRotate: "default", forceTor: "default", egress: "default", warpProtocol: "default" },
     settingsPath: "C:\\data\\larpcode-settings.json",
     autoJb: {
       enabled: autoJb,
@@ -61,6 +62,13 @@ function payload(autoJb: boolean, selection: string, overrides: SettingsOverride
         detail: "wireproxy was not found (bundled, managed install, or PATH).",
         hint: "LarpCode auto-installs pinned wireproxy 1.1.3 on setup.",
       },
+      {
+        id: "usque",
+        name: "usque",
+        installed: false,
+        detail: "usque was not found (bundled, managed install, or PATH).",
+        hint: "LarpCode auto-installs pinned usque 5.0.0 on setup.",
+      },
       { id: "tor", name: "Tor", installed: true, path: "C:\\tor\\tor.exe", detail: "installed", hint: "Optional." },
       {
         id: "impersonate",
@@ -71,7 +79,7 @@ function payload(autoJb: boolean, selection: string, overrides: SettingsOverride
       },
     ],
     proxy: { configured: false },
-    missing: 2,
+    missing: 3,
   }
 }
 
@@ -220,7 +228,7 @@ test("the LarpCode menu opens from the top-right control and toggles Auto JB", a
 
   await openMenu(setup)
   const opened = await setup.waitForFrame((frame) => frame.includes("LarpCode settings"))
-  expect(opened).toContain("2 missing")
+  expect(opened).toContain("3 missing")
   expect(opened).toContain("Dependencies missing")
 
   await setup.mockInput.typeText("Auto JB")
@@ -499,6 +507,31 @@ test("request identity rotation toggles through the settings route", async () =>
   expect(rendered.settingsSaved[0]).toEqual({ egressIdentity: true })
   await setup.waitForFrame((frame) =>
     frame.split("\n").some((line) => /Rotate request identity\s+on$/.test(line.trimEnd())),
+  )
+}, 30_000)
+
+test("WARP protocol cycles from MASQUE to WireGuard and shows the switch guidance", async () => {
+  await using state = await tmpdir()
+  const rendered = await render(state.path)
+  await using setup = rendered.setup
+
+  await openMenu(setup)
+  await setup.mockInput.typeText("WARP protocol")
+  await setup.waitForFrame((frame) =>
+    frame.split("\n").some((line) => /WARP protocol\s+MASQUE$/.test(line.trimEnd())),
+  )
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => rendered.settingsSaved.length === 1)
+  expect(rendered.settingsSaved[0]).toEqual({ warpProtocol: "wireguard" })
+  await setup.waitForFrame((frame) =>
+    frame.split("\n").some((line) => /WARP protocol\s+WireGuard$/.test(line.trimEnd())),
+  )
+
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => rendered.settingsSaved.length === 2)
+  expect(rendered.settingsSaved[1]).toEqual({ warpProtocol: "masque" })
+  await setup.waitForFrame((frame) =>
+    frame.split("\n").some((line) => /WARP protocol\s+MASQUE$/.test(line.trimEnd())),
   )
 }, 30_000)
 

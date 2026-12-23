@@ -53,12 +53,12 @@ export type WarpTunnel = {
   readonly pidFile: string
   readonly logPath: string
   readonly httpPort: number
-  readonly socksPort: number
-  readonly healthPort: number
+  readonly socksPort?: number
+  readonly healthPort?: number
   readonly username: string
   readonly password: string
   readonly httpUrl: string
-  readonly socksUrl: string
+  readonly socksUrl?: string
   readonly exitIp: string
 }
 
