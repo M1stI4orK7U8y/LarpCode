@@ -10,6 +10,7 @@ import {
   usqueListenerReady,
   usqueProxyArgs,
   usqueRegisterArgs,
+  usqueRegisterFailureMessage,
 } from "../src/larpcode-masque.js"
 import { writePidRecord, readPidRecord } from "../src/larpcode-egress-supervisor.js"
 import { warpStateDir } from "../src/larpcode-warp.js"
@@ -67,6 +68,19 @@ describe("usque sidecar arguments and readiness marker", () => {
     expect(usqueListenerReady("2026/12/22 10:00:00 L4 HTTP proxy listening on 127.0.0.1:43111\n")).toBe(true)
     expect(usqueListenerReady("starting registration")).toBe(false)
     expect(usqueListenerReady("")).toBe(false)
+  })
+
+  test("reports HTTPS interception without mislabeling it as a Cloudflare rate limit", () => {
+    const detail =
+      'Failed to register: failed to send request: Post "https://api.cloudflareclient.com/v0a4471/reg": http: server gave HTTP response to HTTPS client'
+    const message = usqueRegisterFailureMessage(1, detail)
+    expect(message).toContain("usque register failed (1)")
+    expect(message).toContain("plain HTTP response")
+    expect(message).toContain("intercepting api.cloudflareclient.com")
+    expect(message).not.toMatch(/rate-limit/i)
+    expect(usqueRegisterFailureMessage(1, "HTTP 429 Too Many Requests")).toContain(
+      "Cloudflare is rate-limiting registrations",
+    )
   })
 })
 

@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { join } from "node:path"
 import { findWgcf, findWireproxy } from "./larpcode-dependencies.js"
 import { installDependency } from "./larpcode-deps-install.js"
+import { withoutProxyEnv } from "./larpcode-egress-env.js"
 import { larpcodeDataDir, rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
 import { isBurnedIp } from "./larpcode-egress-history.js"
 import {
@@ -35,8 +36,8 @@ import {
   DEFAULT_WARP_ENDPOINT,
   WARP_KEEPALIVE_SECS,
   chooseWarpEndpoint,
+  classifyRegistrationFailure,
   clearRegistrationBackoff,
-  isRegistrationRateLimit,
   noteRegistrationBackoff,
   registrationBackoffRemaining,
   tuneWarpProfile,
@@ -132,7 +133,13 @@ function run(
       execFile(
         binary,
         [...args],
-        { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" },
+        {
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024,
+          encoding: "utf8",
+          env: withoutProxyEnv(),
+        },
         (error, stdout, stderr) => {
           const code =
             error === null
@@ -477,6 +484,20 @@ async function generateProfile(
   return { ok: true, profileText }
 }
 
+/** User-facing error for a failed `wgcf register`, distinguishing rate limits from HTTPS interception. */
+export function wgcfRegisterFailureMessage(code: number, detail: string): string {
+  const kind = classifyRegistrationFailure(detail)
+  const hint =
+    kind === "rate-limit"
+      ? "Cloudflare is rate-limiting registrations; try again later, or use Tor or Direct."
+      : kind === "https-interception"
+        ? "The HTTPS registration request received a plain HTTP response, so a proxy, VPN, antivirus HTTPS scan, or captive portal is intercepting api.cloudflareclient.com. Disable HTTPS interception or complete the captive-portal login, then retry."
+        : kind === "proxy"
+          ? "The proxy connection to Cloudflare failed before reaching the API; check proxy/VPN settings, then retry or use Direct."
+          : "Cloudflare did not report a rate limit; check the error above, retry, or use Tor or Direct."
+  return `wgcf register failed (${code}): ${detail}. ${hint}`
+}
+
 /**
  * Register a fresh wgcf identity into temp files without touching the live
  * account/profile. The caller promotes the files only after a tunnel verifies,
@@ -506,18 +527,14 @@ async function registerFreshIdentity(
   const registered = await run(wgcfBin, ["register", "--accept-tos", "--config", paths.accountPath], 45_000)
   if (registered.code !== 0) {
     const detail = clean(registered.stderr || registered.stdout || registered.error || "register failed")
-    const rateLimited = isRegistrationRateLimit(detail)
-    if (rateLimited) noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
-    log(`[warp] register failed code=${registered.code} ${detail.slice(0, 300)}`)
+    const kind = classifyRegistrationFailure(detail)
+    if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+    log(`[warp] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
     return {
       ok: false,
       step: "register",
-      ...(rateLimited ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
-      error: `wgcf register failed (${registered.code}): ${detail}. ${
-        rateLimited
-          ? "Cloudflare is rate-limiting registrations; try again later, or use Tor or Direct."
-          : "Cloudflare may be rate-limiting registrations; try Tor or Direct."
-      }`,
+      ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+      error: wgcfRegisterFailureMessage(registered.code, detail),
     }
   }
   clearRegistrationBackoff(dir)

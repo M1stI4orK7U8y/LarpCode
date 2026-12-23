@@ -183,6 +183,37 @@ describe("supervisor process lifecycle", () => {
     expect(readPidRecord(pidFile)).toMatchObject({ childPid: 0, kind: "warp" })
   })
 
+  test("runs supervised children without inherited proxy environment", async () => {
+    const output = path.join(root, "child-env.json")
+    const pidFile = path.join(root, "env-child.pid")
+    const logPath = path.join(root, "env-child.log")
+    const proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] as const
+    const savedProxy = Object.fromEntries(proxyKeys.map((key) => [key, process.env[key]]))
+    const script = `require("node:fs").writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.env))`
+    for (const key of proxyKeys) process.env[key] = "http://127.0.0.1:9"
+    process.env.LARPCODE_ENV_KEEP = "keep-me"
+    try {
+      const value = spec({
+        kind: "masque",
+        binary: process.execPath,
+        args: ["-e", script],
+        pidFile,
+        logPath,
+      })
+      expect(await runSupervisor(value)).toBe(0)
+      const childEnv = JSON.parse(fs.readFileSync(output, "utf8")) as Record<string, string>
+      for (const key of proxyKeys) expect(childEnv[key]).toBeUndefined()
+      expect(childEnv.LARPCODE_ENV_KEEP).toBe("keep-me")
+    } finally {
+      for (const key of proxyKeys) {
+        const before = savedProxy[key]
+        if (before === undefined) delete process.env[key]
+        else process.env[key] = before
+      }
+      delete process.env.LARPCODE_ENV_KEEP
+    }
+  })
+
   test("parent death kills the supervised child and removes the pid record", async () => {
     const parent = spawnSleeper()
     const pidFile = path.join(root, "parent-death.pid")

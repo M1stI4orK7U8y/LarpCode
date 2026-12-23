@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path"
 import { findUsque } from "./larpcode-dependencies.js"
 import { installDependency } from "./larpcode-deps-install.js"
+import { withoutProxyEnv } from "./larpcode-egress-env.js"
 import { rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
 import { missingAssetMessage, resolveAsset, USQUE_VERSION } from "./larpcode-egress-manifest.js"
 import {
@@ -41,8 +42,8 @@ import {
   type WarpTunnel,
 } from "./larpcode-warp.js"
 import {
+  classifyRegistrationFailure,
   clearRegistrationBackoff,
-  isRegistrationRateLimit,
   noteRegistrationBackoff,
   registrationBackoffRemaining,
   REGISTRATION_BACKOFF_MS,
@@ -80,7 +81,13 @@ function run(
       execFile(
         binary,
         [...args],
-        { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" },
+        {
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024,
+          encoding: "utf8",
+          env: withoutProxyEnv(),
+        },
         (error, stdout, stderr) => {
           const code =
             error === null
@@ -206,6 +213,20 @@ async function resolveDeps(
   return { ok: true, usque }
 }
 
+/** User-facing error for a failed `usque register`, distinguishing rate limits from HTTPS interception. */
+export function usqueRegisterFailureMessage(code: number, detail: string): string {
+  const kind = classifyRegistrationFailure(detail)
+  const hint =
+    kind === "rate-limit"
+      ? "Cloudflare is rate-limiting registrations; try again later, switch the WARP protocol to WireGuard, or use Direct."
+      : kind === "https-interception"
+        ? "The HTTPS registration request received a plain HTTP response, so a proxy, VPN, antivirus HTTPS scan, or captive portal is intercepting api.cloudflareclient.com. Disable HTTPS interception or complete the captive-portal login, then retry."
+        : kind === "proxy"
+          ? "The proxy connection to Cloudflare failed before reaching the API; check proxy/VPN settings, then retry or use Direct."
+          : "Cloudflare did not report a rate limit; check the error above, retry, or switch the WARP protocol to WireGuard or use Direct."
+  return `usque register failed (${code}): ${detail}. ${hint}`
+}
+
 async function registerIdentity(
   usque: string,
   dir: string,
@@ -230,18 +251,14 @@ async function registerIdentity(
     const detail = clean(
       registered.stderr || registered.stdout || registered.error || "register failed",
     )
-    const rateLimited = isRegistrationRateLimit(detail)
-    if (rateLimited) noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
-    log(`[masque] register failed code=${registered.code} ${detail.slice(0, 300)}`)
+    const kind = classifyRegistrationFailure(detail)
+    if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+    log(`[masque] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
     return {
       ok: false,
       step: "register",
-      ...(rateLimited ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
-      error: `usque register failed (${registered.code}): ${detail}. ${
-        rateLimited
-          ? "Cloudflare is rate-limiting registrations; try again later, switch the WARP protocol to WireGuard, or use Direct."
-          : "Cloudflare may be rate-limiting registrations; switch the WARP protocol to WireGuard or use Direct."
-      }`,
+      ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+      error: usqueRegisterFailureMessage(registered.code, detail),
     }
   }
   clearRegistrationBackoff(dir)

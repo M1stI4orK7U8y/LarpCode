@@ -1,10 +1,12 @@
-// Parent-watchdog supervisor for wireproxy and tor. The server spawns this
-// hidden mode (larpcode --egress-supervisor=<base64 JSON>); it spawns the real
-// child without `detached`, pipes its output into a capped log, writes a PID
-// record, and kills the child as soon as the server parent disappears.
+// Parent-watchdog supervisor for wireproxy, usque, and tor. The server spawns
+// this hidden mode (larpcode --egress-supervisor=<base64 JSON>); it spawns the
+// real child without `detached`, pipes its output into a capped log, writes a
+// PID record, and kills the child as soon as the server parent disappears.
+// Children never inherit ambient proxy environment variables.
 
 import { spawn, type ChildProcess } from "node:child_process"
 import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { withoutProxyEnv } from "./larpcode-egress-env.js"
 import { commandLineForPid, isPidAlive, killPid, sleep } from "./larpcode-egress-state.js"
 
 export type SupervisorKind = "warp" | "masque" | "tor"
@@ -170,7 +172,7 @@ export function spawnSupervisor(spec: SupervisorSpec): ChildProcess {
   const child = spawn(process.execPath, args, {
     stdio: "ignore",
     windowsHide: true,
-    env: { ...process.env, ...(spec.env ?? {}) },
+    env: withoutProxyEnv({ ...process.env, ...(spec.env ?? {}) }),
   })
   child.unref()
   return child
@@ -197,7 +199,7 @@ export async function runSupervisor(spec: SupervisorSpec): Promise<number> {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
     detached: false,
-    env: { ...process.env, ...(spec.env ?? {}) },
+    env: withoutProxyEnv({ ...process.env, ...(spec.env ?? {}) }),
   })
   const write = (chunk: Buffer | string) => {
     try {

@@ -19,6 +19,7 @@ import {
   warpHandshakeUnanswered,
   warpIdentityRejection,
   warpRotationStatus,
+  wgcfRegisterFailureMessage,
   wireproxyRunArgs,
   wireproxyTestArgs,
 } from "../src/larpcode-warp.js"
@@ -129,6 +130,18 @@ describe("WARP profile and wireproxy config", () => {
     for (const token of tokens) {
       expect(token).toMatch(/^[A-Za-z0-9_-]{24}$/)
     }
+  })
+
+  test("reports wgcf HTTPS interception without mislabeling it as a Cloudflare rate limit", () => {
+    const detail =
+      'failed to send request: Post "https://api.cloudflareclient.com/v0a4471/reg": http: server gave HTTP response to HTTPS client'
+    const message = wgcfRegisterFailureMessage(1, detail)
+    expect(message).toContain("wgcf register failed (1)")
+    expect(message).toContain("plain HTTP response")
+    expect(message).not.toMatch(/rate-limit/i)
+    expect(wgcfRegisterFailureMessage(1, "HTTP 429 Too Many Requests")).toContain(
+      "Cloudflare is rate-limiting registrations",
+    )
   })
 })
 

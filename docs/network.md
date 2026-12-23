@@ -16,8 +16,10 @@ The route is chosen in **Settings → Network** or with
   `usque`/`wireproxy` (WARP) or `tor` (Tor). It runs them under a hidden supervisor
   process (`larpcode --egress-supervisor=<base64url JSON>`) that watches the
   parent and kills the child when the server disappears. No detached tunnel
-  daemons are left behind, and LarpCode never sets `HTTP_PROXY`,
-  `HTTPS_PROXY`, or `ALL_PROXY` for child processes.
+  daemons are left behind. Tunnel sidecars (`usque`, `wgcf`, `wireproxy`, `tor`)
+  and the supervisor run with every `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+  and `NO_PROXY` spelling removed, so ambient proxy variables cannot reroute
+  Cloudflare registration or the tunnel itself.
 - **Desktop main is a client.** It polls `GET /_larpcode/egress` every second
   (2 second timeout) and, only while WARP is ready, reads the authenticated
   loopback descriptor from `GET /_larpcode/egress/client`. It then points the
@@ -110,7 +112,7 @@ LarpCode's chosen exit, not merely after a process starts.
      (`LARPCODE_WARP_ENDPOINTS` overrides the list); legacy `CheckAlive` /
      `CheckAliveInterval` health-ping keys are stripped. A successful profile
      is cached as `wgcf-profile.last-good.conf`; if registration is rate
-     limited (HTTP 429) or fails, LarpCode records a 15-minute backoff in
+     limited (HTTP 429), LarpCode records a 15-minute backoff in
      `registration-backoff.json` and reuses the last good profile when one is
      available.
   2. `wireproxy.conf` is generated with `WGConfig`, `[http]` and `[Socks5]`
@@ -453,6 +455,13 @@ routed by LarpCode.
   `host:port` endpoints to rotate through a different pool. If MASQUE
   registration is being rate limited, try switching the WARP protocol to
   WireGuard.
+- **`usque register failed` with `http: server gave HTTP response to HTTPS
+  client`** - the HTTPS request to `api.cloudflareclient.com` received a plain
+  HTTP response instead of TLS. Tunnel sidecars ignore inherited proxy
+  variables, so a VPN, antivirus HTTPS scan, captive portal, or system-level
+  proxy is intercepting the connection. Disable HTTPS scanning/interception or
+  complete the captive-portal login, then retry or use Direct. This is not a
+  Cloudflare rate limit and does not start the 15-minute registration backoff.
 - **Tunnel failed with step `watchdog`** — the 15-second health check could no
   longer prove the tunnel. Requests fail closed; open **Settings → Network**,
   run setup/test, or switch to Direct.

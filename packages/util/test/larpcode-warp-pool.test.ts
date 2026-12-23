@@ -10,6 +10,7 @@ import {
   WARP_KEEPALIVE_SECS,
   WARP_MTU,
   chooseWarpEndpoint,
+  classifyRegistrationFailure,
   clearRegistrationBackoff,
   isRegistrationRateLimit,
   noteRegistrationBackoff,
@@ -180,5 +181,21 @@ describe("WARP registration backoff", () => {
     expect(isRegistrationRateLimit("please try again later")).toBe(true)
     expect(isRegistrationRateLimit("wgcf register failed: connection refused")).toBe(false)
     expect(isRegistrationRateLimit("")).toBe(false)
+  })
+
+  test("classifies plain-HTTP TLS interception separately from Cloudflare rate limits", () => {
+    const exactError =
+      'Failed to register: failed to send request: Post "https://api.cloudflareclient.com/v0a4471/reg": http: server gave HTTP response to HTTPS client'
+    expect(classifyRegistrationFailure(exactError)).toBe("https-interception")
+    expect(classifyRegistrationFailure("proxyconnect tcp: tls: first record does not look like a TLS handshake")).toBe(
+      "https-interception",
+    )
+    expect(
+      classifyRegistrationFailure(
+        "proxyconnect tcp: dial tcp 127.0.0.1:7890: connectex: No connection could be made",
+      ),
+    ).toBe("proxy")
+    expect(classifyRegistrationFailure("HTTP 429 Too Many Requests")).toBe("rate-limit")
+    expect(classifyRegistrationFailure("wgcf register failed: connection refused")).toBe("other")
   })
 })

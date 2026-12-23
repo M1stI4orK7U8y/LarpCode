@@ -34,6 +34,7 @@ import { spawn } from "node:child_process"
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname as pathDirname, join as pathJoin } from "node:path"
 import { resolveDependency } from "./larpcode-dependencies.js"
+import { withoutProxyEnv } from "./larpcode-egress-env.js"
 import { diagLogPath, larpcodeGlobalDataDir } from "./larpcode-egress-state.js"
 
 
@@ -642,7 +643,6 @@ export type ImpersonateOptions = {
 // historical proxy/gate ports.
 const PROXY_ENV_KEYS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] as const
 const APP_OWNED_PROXY_PORTS = new Set([18118, 18119, 18120, 19050, 40000, 40001])
-const CHILD_PROXY_ENV_DROP = new Set<string>([...PROXY_ENV_KEYS, "NO_PROXY", "no_proxy"])
 
 export function ownProxy(env: Record<string, string | undefined> = process.env): string | undefined {
   let raw: string | undefined
@@ -673,12 +673,7 @@ export function ownProxy(env: Record<string, string | undefined> = process.env):
 
 /** Child env with every proxy/NO_PROXY spelling removed (reference run_clean plus NO_PROXY ownership). */
 export function cleanProxyEnv(env: Record<string, string | undefined> = process.env): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const [key, value] of Object.entries(env)) {
-    if (typeof value !== "string" || CHILD_PROXY_ENV_DROP.has(key)) continue
-    out[key] = value
-  }
-  return out
+  return withoutProxyEnv(env)
 }
 
 /** Proxy arguments for the curl-impersonate child. Direct (`undefined`) resolves ownProxy. */

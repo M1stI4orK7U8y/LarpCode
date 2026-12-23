@@ -205,3 +205,21 @@ export function clearRegistrationBackoff(dir: string): void {
 export function isRegistrationRateLimit(text: string): boolean {
   return /\b429\b|too many requests|rate[ -]?limit|try again later/i.test(text)
 }
+
+export type RegistrationFailureKind = "rate-limit" | "https-interception" | "proxy" | "other"
+
+const HTTPS_INTERCEPTION =
+  /http: server gave HTTP response to HTTPS client|first record does not look like a TLS handshake/i
+const PROXY_CONNECT_FAILURE = /proxyconnect tcp:/i
+
+/**
+ * Distinguish Cloudflare rate limits from local TLS/proxy interception so a
+ * broken proxy path never starts the 15-minute registration backoff or gets
+ * mislabeled as Cloudflare throttling.
+ */
+export function classifyRegistrationFailure(text: string): RegistrationFailureKind {
+  if (HTTPS_INTERCEPTION.test(text)) return "https-interception"
+  if (PROXY_CONNECT_FAILURE.test(text)) return "proxy"
+  if (isRegistrationRateLimit(text)) return "rate-limit"
+  return "other"
+}
