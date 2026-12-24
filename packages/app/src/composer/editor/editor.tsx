@@ -26,6 +26,7 @@ import { ProviderModelIcon } from "@/providers/models/provider-group"
 import { useI18n } from "@opencode/ui/context/i18n"
 import { Button } from "@opencode/ui/button"
 import { LarpcodeAbliteratedToggle } from "@/larpcode-abliterated-toggle"
+import { LarpcodeEgressRotate } from "../egress-rotate"
 import { Keybind } from "@opencode/ui/keybind"
 import { Menu } from "@opencode/ui/menu"
 import { MenuScroll } from "@opencode/ui/menu-scroll"
@@ -510,6 +511,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
                 </Show>
               </Show>
               <LarpcodeAbliteratedToggle />
+              <LarpcodeEgressRotate />
             </div>
           </div>
           <Show when={!touch()}>

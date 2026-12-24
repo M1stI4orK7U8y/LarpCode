@@ -1376,6 +1376,12 @@ export function createSessionTimelineRowRenderer(input: {
       }
     })
 
+    // A Direct free-limit refusal shares opencode.ai's free pool; Network settings can switch the server to WARP.
+    const freeLimitWarp = createMemo(() => {
+      if (current().kind !== "free-limit" || input.actions?.egressMode !== "direct") return
+      return input.actions?.openNetworkSettings
+    })
+
     return (
       <Frame row={current()}>
         <div data-slot="session-turn-message-container" class={`w-full ${padding()}`}>
@@ -1411,6 +1417,20 @@ export function createSessionTimelineRowRenderer(input: {
                   class="text-[13px] font-[440] leading-text-compact tracking-[-0.04px] text-v2-text-text-muted"
                 >
                   {text()}
+                  <Show when={freeLimitWarp()}>
+                    {(open) => (
+                      <>
+                        <span aria-hidden="true">{" · "}</span>
+                        <button
+                          type="button"
+                          class="font-[530] text-v2-text-text-base hover:underline focus-visible:underline focus-visible:outline-none"
+                          onClick={() => open()()}
+                        >
+                          {i18n.t("ui.sessionTurn.freeLimit.switchWarp")}
+                        </button>
+                      </>
+                    )}
+                  </Show>
                 </div>
               )}
             </Match>

@@ -58,6 +58,10 @@ export const LARPCODE_COPY = {
     "Prompts may be logged by Kilo and used to improve their services. Not suitable for production or sensitive data work.",
   "dialog.provider.larpcode.tagline": "Free with no account",
 
+  "user.egressRotate.busy": "Rotating.",
+  "user.egressRotate.pending": "Rotating exit IP.",
+  "user.egressRotate.failed": "Couldn't rotate exit IP",
+
   "user.autoJb.toggleLabel": "Auto JB · {{profile}}",
   "user.autoJb.toggleOn": "Auto JB is on and using {{profile}} for this model. Click to turn off.",
   "user.autoJb.toggleOff": "Auto JB is off. Click to use {{profile}} for this model.",

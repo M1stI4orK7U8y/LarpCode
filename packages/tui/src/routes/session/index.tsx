@@ -39,6 +39,7 @@ import {
   type ModelInfo,
 } from "@opencode/client"
 import { useLocal } from "../../context/local"
+import { useLarpcode } from "../../context/larpcode"
 import { Locale } from "../../util/locale"
 import { FilePath } from "../../ui/file-path"
 import {
@@ -2446,6 +2447,8 @@ function freeLimitReset(delay: number | undefined, base: number) {
 
 function FreeLimitNotice(props: { message: Pick<SessionMessageAssistant, "error" | "time"> }) {
   const theme = useTheme()
+  const larpcode = useLarpcode()
+  const direct = createMemo(() => larpcode.data()?.settings.egress === "direct")
   const reset = createMemo(() =>
     freeLimitReset(props.message.error?.retryAfterMs, props.message.time.completed ?? props.message.time.created),
   )
@@ -2455,6 +2458,11 @@ function FreeLimitNotice(props: { message: Pick<SessionMessageAssistant, "error"
         opencode.ai's shared free pool is refusing requests{reset() ? ` until ${reset()}` : ""}. This is not your local
         usage. Retry or switch models.
       </text>
+      <Show when={direct()}>
+        <text fg={theme.text.muted}>
+          Switch to WARP mode → <span style={{ fg: theme.text.base }}>/larpcode:settings</span>
+        </text>
+      </Show>
       <text fg={theme.text.muted}>
         Switch model → <span style={{ fg: theme.text.base }}>/models</span>
       </text>

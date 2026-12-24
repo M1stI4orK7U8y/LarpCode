@@ -38,6 +38,10 @@ export type SessionUserActions = {
   openAttachment?: (file: PromptAttachment) => void
   /** Opens the model picker, which a budget notice offers when a budget pauses the model in use. */
   chooseModel?: () => void
+  /** The connected server's egress mode. A free-limit refusal in Direct mode offers switching to WARP. */
+  egressMode?: "direct" | "warp" | "tor"
+  /** Opens Network settings, where the free-limit WARP hint sends a Direct-mode user. */
+  openNetworkSettings?: () => void
   revert?: (input: { sessionID: string; messageID: string }) => Promise<void> | void
   /** Starts a new session with the history before this message and its prompt in the composer. */
   fork?: (input: { sessionID: string; messageID: string }) => Promise<void> | void

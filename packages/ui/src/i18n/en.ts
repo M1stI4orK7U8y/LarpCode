@@ -87,6 +87,7 @@ const source = {
   "ui.sessionTurn.retry.geminiHot": "gemini is way too hot right now",
   "ui.sessionTurn.freeLimit.title": "You've used today's free messages.",
   "ui.sessionTurn.freeLimit.lineReset": "You've used today's free messages. They reset at {{time}}.",
+  "ui.sessionTurn.freeLimit.switchWarp": "Switch to WARP mode → Network settings",
   "ui.sessionTurn.budgetLimit.all":
     "Workspace budget reached · paid models paused until {{time}} · free models still work",
   "ui.sessionTurn.budgetLimit.allUntilReset":

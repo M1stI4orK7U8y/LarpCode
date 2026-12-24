@@ -6,6 +6,7 @@ import { authTokenFromCredentials } from "@/runtime/server/api"
 import { useServerCtx } from "@/runtime/server/runtime"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useSettingsDialog } from "@/settings/command"
+import { isPublicEgressState } from "@/larpcode-egress-state"
 import { statusView, type StatusTone } from "@/settings/general/larpcode-egress-machine"
 import "./larpcode-egress-indicator.css"
 
@@ -19,12 +20,6 @@ type IndicatorView = {
   readonly params?: { readonly ip: string }
   readonly tone: StatusTone
   readonly state: string
-}
-
-function isPublicEgressState(value: unknown): value is PublicEgressState {
-  if (!value || typeof value !== "object") return false
-  const state = value as Record<string, unknown>
-  return (state.mode === "direct" || state.mode === "warp" || state.mode === "tor") && typeof state.phase === "string"
 }
 
 function indicatorView(feed: Feed): IndicatorView {

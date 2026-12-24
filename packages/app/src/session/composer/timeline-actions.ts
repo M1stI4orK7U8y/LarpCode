@@ -19,6 +19,8 @@ export function createTimelineActions(
   view: TimelineActionsView,
   actions: Required<Pick<SessionUserActions, "revert" | "fork" | "chooseModel" | "openAttachment">> & {
     pending: TimelinePendingActions
+    egressMode?: SessionUserActions["egressMode"]
+    openNetworkSettings?: SessionUserActions["openNetworkSettings"]
   },
 ): SessionUserActions {
   const pending: PendingActions = {
@@ -43,6 +45,12 @@ export function createTimelineActions(
     },
     get chooseModel() {
       return view.isChild() ? undefined : actions.chooseModel
+    },
+    get egressMode() {
+      return view.isChild() ? undefined : actions.egressMode
+    },
+    get openNetworkSettings() {
+      return view.isChild() ? undefined : actions.openNetworkSettings
     },
     openAttachment: actions.openAttachment,
   }

@@ -6,7 +6,6 @@ import { createStore, produce } from "solid-js/store"
 import type {
   BurnedIpEntry,
   IpUsageEntry,
-  PublicEgressState,
   RequestLogEntry,
   RotationHistoryEntry,
 } from "@opencode/util/larpcode-egress-state"
@@ -15,6 +14,7 @@ import { usePlatform } from "@/runtime/platform/platform"
 import { authTokenFromCredentials } from "@/runtime/server/api"
 import { useServerCtx } from "@/runtime/server/runtime"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
+import { isPublicEgressState } from "@/larpcode-egress-state"
 import { SettingsList } from "@/settings/list"
 import { SettingsRow } from "@/settings/row"
 import {
@@ -115,12 +115,6 @@ type SettingsBody = {
 }
 
 const EGRESS_DEPENDENCIES = new Set(["wireproxy", "wgcf", "usque", "tor"])
-
-function isPublicEgressState(value: unknown): value is PublicEgressState {
-  if (!value || typeof value !== "object") return false
-  const state = value as Record<string, unknown>
-  return (state.mode === "direct" || state.mode === "warp" || state.mode === "tor") && typeof state.phase === "string"
-}
 
 function isProbeResult(value: unknown): value is EgressProbeResult {
   if (!value || typeof value !== "object") return false

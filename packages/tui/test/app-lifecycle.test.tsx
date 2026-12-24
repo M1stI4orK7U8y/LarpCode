@@ -1778,6 +1778,8 @@ test("free usage limit shows an inline retry notice and keeps the composer usabl
   const frame = setup.captureCharFrame().replace(/\s+/g, " ")
   expect(frame).toContain("This is not your local usage")
   expect(frame).toContain("Switch model → /models")
+  expect(frame).not.toContain("Switch to WARP mode")
+  expect(frame).not.toContain("/larpcode:settings")
   expect(frame).not.toContain("OpenCode Go")
   expect(frame).not.toContain("Free limit reached")
   expect(frame).not.toContain("Session failed")
@@ -1789,6 +1791,106 @@ test("free usage limit shows an inline retry notice and keeps the composer usabl
   await setup.mockInput.typeText(" next draft")
   await setup.waitForFrame((frame) => frame.includes("next draft"))
   expect(setup.captureCharFrame()).not.toContain("Free limit reached")
+})
+test("Direct-mode free usage limit notice suggests switching to WARP mode", async () => {
+  await using state = await tmpdir()
+  const session = {
+    id: "ses_free_limit_direct",
+    projectID: "proj_test",
+    location: { directory },
+    title: "Free limit direct",
+    agent: "build",
+    model: { providerID: "opencode", id: "big-pickle" },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 1, updated: 1 },
+  }
+  const model = { id: "big-pickle", providerID: "opencode" }
+  const error = {
+    type: "provider.free-limit",
+    message: "Free usage limit reached.",
+    status: 429,
+    retryAfterMs: 3_600_000,
+  }
+  await using setup = await createAppFixture({
+    width: 100,
+    state: state.path,
+    args: { sessionID: session.id },
+    config: { animations: false, tabs: { mode: "off" } },
+    fetch: (url) => {
+      if (url.pathname === "/_larpcode/settings")
+        return json({
+          ok: true,
+          settings: {
+            autoRotate: true,
+            autoRotateMaxPerHour: 30,
+            forceTor: false,
+            egress: "direct",
+            warpProtocol: "masque",
+          },
+          sources: { autoRotate: "default", forceTor: "default", egress: "default", warpProtocol: "default" },
+          settingsPath: "/tmp/larpcode-settings.json",
+          autoJb: { enabled: false, custom: false, selection: "auto", profiles: [], length: 0, max: 0 },
+          dependencies: [],
+          proxy: { configured: false },
+          missing: 0,
+        })
+      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
+      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
+      if (url.pathname === `/api/session/${session.id}/message`)
+        return json({
+          data: [
+            {
+              id: "msg_free_assistant",
+              type: "assistant",
+              agent: "build",
+              model,
+              content: [],
+              time: { created: 2 },
+            },
+            { id: "msg_free_user", type: "user", text: "Refactor the parser", time: { created: 1 } },
+          ],
+          cursor: {},
+        })
+      if ([`/api/session/${session.id}/inbox`, `/api/session/${session.id}/permission`].includes(url.pathname))
+        return json({ data: [] })
+      return undefined
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame((frame) => frame.includes("Refactor the parser") && frame.includes("commands"))
+  setup.events.emit({
+    id: "evt_free_limit_direct",
+    created: 3,
+    type: "session.step.failed",
+    durable: { aggregateID: session.id, seq: 1, version: 1 },
+    data: { sessionID: session.id, assistantMessageID: "msg_free_assistant", error },
+  })
+  await setup.waitForFrame(
+    (frame) => frame.includes("shared free pool is refusing") && frame.includes("Switch to WARP mode"),
+  )
+  const frame = setup.captureCharFrame().replace(/\s+/g, " ")
+  expect(frame).toContain("This is not your local usage")
+  expect(frame).toContain("Switch to WARP mode → /larpcode:settings")
+  expect(frame).toContain("Switch model → /models")
+  expect(frame).not.toContain("Free limit reached")
+  expect(frame).not.toContain("Session failed")
+
+  setup.events.emit({
+    id: "evt_free_limit_egress_warp",
+    created: 4,
+    type: "larpcode.egress.updated",
+    data: { state: { mode: "warp", phase: "ready", exitIp: "203.0.113.5" } },
+  })
+  await setup.waitForFrame((frame) => !frame.includes("Switch to WARP mode"))
+
+  setup.events.emit({
+    id: "evt_free_limit_egress_direct",
+    created: 5,
+    type: "larpcode.egress.updated",
+    data: { state: { mode: "direct", phase: "off" } },
+  })
+  await setup.waitForFrame((frame) => frame.includes("Switch to WARP mode → /larpcode:settings"))
 })
 test("free usage limit notice never opens a modal or overwrites a typing draft across two TUI instances", async () => {
   await using state = await tmpdir()

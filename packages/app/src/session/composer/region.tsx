@@ -16,6 +16,8 @@ import { useCommand } from "@/shell/commands/command"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useData, useServer } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
+import { useSettingsDialog } from "@/settings/command"
+import { useLarpcodeEgressMode } from "@/larpcode-egress"
 import { showToast } from "@/shell/notifications/toast"
 import { errorMessage } from "@/shell/layout/helpers"
 import { useLocal } from "@/providers/models/selection"
@@ -71,6 +73,8 @@ export function createActiveSessionRegion(input: {
   const navigate = useNavigate()
   const platform = usePlatform()
   const prompt = useComposerState()
+  const egressMode = useLarpcodeEgressMode()
+  const showNetworkSettings = useSettingsDialog("network")
   const state = createSessionRequestModel()
   const controls = createComposerControls()
   let promptRef: HTMLDivElement | undefined
@@ -405,6 +409,10 @@ export function createActiveSessionRegion(input: {
           fork: forkMessage,
           pending: pendingSteer,
           chooseModel: () => command.trigger("model.choose"),
+          get egressMode() {
+            return egressMode()
+          },
+          openNetworkSettings: () => showNetworkSettings(),
           openAttachment,
         }),
     },

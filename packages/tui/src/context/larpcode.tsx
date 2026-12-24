@@ -252,7 +252,10 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
     onCleanup(
       client.event.on("larpcode.egress.updated", (event) => {
         const state = parseEgressState(event.data?.state)
-        if (state && store.data) setStore("data", "egressState", state)
+        if (state && store.data) {
+          setStore("data", "egressState", state)
+          setStore("data", "settings", "egress", state.mode)
+        }
       }),
     )
     onCleanup(client.event.on("server.connected", () => void refresh()))
